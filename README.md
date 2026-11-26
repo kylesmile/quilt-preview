@@ -1,5 +1,9 @@
 # Quilt Preview
 
+My sister wanted to preview a quilt design with different colors, so I had Claude build an app for her.
+
+## Details
+
 A native macOS app for trying out quilt designs before cutting fabric.
 
 Design one block at a time, then tile the blocks into the quilt.
