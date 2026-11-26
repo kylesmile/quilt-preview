@@ -248,29 +248,51 @@ final class EditorController: ObservableObject {
         canvasCommands.send(.fit)
     }
 
-    // MARK: Photos
+    // MARK: Importing patterns
 
-    func choosePhoto() {
-        guard let url = openImagePanel(message: "Choose a photo or drawing of a quilt pattern") else { return }
-        beginPhotoImport(from: url)
+    func choosePattern() {
+        guard let url = openImagePanel(message: "Choose a screenshot or picture of a quilt pattern") else { return }
+        beginImport(from: url)
     }
 
-    func beginPhotoImport(from url: URL) {
+    func beginImport(from url: URL) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let image = ImageLoader.image(at: url, maxPixelSize: 2000),
-              let data = ImageLoader.encode(image, as: .jpeg, quality: 0.8)
-        else {
+        guard let image = ImageLoader.image(at: url, maxPixelSize: 2400) else {
             showError("That file couldn't be opened as a picture.")
+            return
+        }
+        beginImport(of: image)
+    }
+
+    var clipboardHasPicture: Bool {
+        NSPasteboard.general.canReadObject(forClasses: [NSImage.self], options: nil)
+    }
+
+    /// Imports a screenshot copied to the clipboard (⌃⇧⌘4 copies one).
+    func importFromClipboard() {
+        guard let picture = NSImage(pasteboard: NSPasteboard.general),
+              let tiff = picture.tiffRepresentation,
+              let image = ImageLoader.image(from: tiff, maxPixelSize: 2400)
+        else {
+            showError("There's no picture on the clipboard. Take a screenshot with ⌃⇧⌘4 to copy one.")
+            return
+        }
+        beginImport(of: image)
+    }
+
+    private func beginImport(of image: CGImage) {
+        guard let data = ImageLoader.encode(image, as: .png) else {
+            showError("That picture couldn't be read.")
             return
         }
         importItem = ImportItem(image: image, data: data)
     }
 
-    func applyImport(_ result: ExtractionResult, item: ImportItem, replace: Bool) {
+    func applyImport(_ result: ExtractionResult, referenceData: Data, replace: Bool) {
         let refID = UUID().uuidString
         let rect = CGRect(origin: .zero, size: result.size)
-        modify(replace ? "Replace with Photo Pieces" : "Add Photo Pieces") { p in
+        modify(replace ? "Replace with Pattern Pieces" : "Add Pattern Pieces") { p in
             if replace {
                 p.pieces = result.pieces
                 p.width = (Double(result.size.width) * 100).rounded() / 100
@@ -279,7 +301,7 @@ final class EditorController: ObservableObject {
                 p.add(result.pieces)
             }
             if replace || p.referenceImageID == nil {
-                p.images[refID] = item.data
+                p.images[refID] = referenceData
                 p.referenceImageID = refID
                 p.referenceRect = rect
             }
@@ -289,7 +311,7 @@ final class EditorController: ObservableObject {
     }
 
     func removeReferencePhoto() {
-        modify("Remove Photo") { p in
+        modify("Remove Picture") { p in
             p.referenceImageID = nil
             p.referenceRect = nil
         }
@@ -365,10 +387,14 @@ final class EditorController: ObservableObject {
         }
     }
 
+    /// Pastes copied pieces, or starts importing a pasted screenshot.
     func paste() {
         guard let data = NSPasteboard.general.data(forType: Self.pasteboardType),
               let clip = try? JSONDecoder().decode(Clip.self, from: data)
-        else { return }
+        else {
+            if clipboardHasPicture { importFromClipboard() }
+            return
+        }
         let g = pattern.gridSize
         let pieces = clip.pieces.map { piece in
             Piece(points: piece.points.map { CGPoint(x: $0.x + g, y: $0.y + g) }, fabric: piece.fabric)

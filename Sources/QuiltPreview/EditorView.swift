@@ -25,7 +25,7 @@ struct EditorView: View {
             }
             .dropDestination(for: URL.self) { urls, _ in
                 guard let url = urls.first else { return false }
-                controller.beginPhotoImport(from: url)
+                controller.beginImport(from: url)
                 return true
             }
             .inspector(isPresented: $showInspector) {
@@ -35,8 +35,8 @@ struct EditorView: View {
         }
         .toolbar { toolbar }
         .sheet(item: $controller.importItem) { item in
-            ImportSheet(item: item) { result, replace in
-                controller.applyImport(result, item: item, replace: replace)
+            ImportSheet(item: item) { result, data, replace in
+                controller.applyImport(result, referenceData: data, replace: replace)
             }
         }
         .sheet(isPresented: $controller.showingRepeat) {
@@ -58,17 +58,22 @@ struct EditorView: View {
             .help("Select and move pieces (V), or click corner by corner to draw a new shape (P)")
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            Button { controller.choosePhoto() } label: {
-                Label("Import Photo", systemImage: "photo.badge.plus")
+            Menu {
+                Button("Choose a Picture…") { controller.choosePattern() }
+                Button("Paste Screenshot") { controller.importFromClipboard() }
+            } label: {
+                Label("Import Pattern", systemImage: "photo.badge.plus")
+            } primaryAction: {
+                controller.choosePattern()
             }
-            .help("Turn a photo or drawing of a quilt into pieces")
+            .help("Turn a screenshot of a quilt pattern into pieces")
             Toggle(isOn: $controller.showGrid) { Label("Grid", systemImage: "squareshape.split.3x3") }
                 .help("Show the grid")
             Toggle(isOn: $controller.snapToGrid) { Label("Snap", systemImage: "scope") }
                 .help("Snap to the grid while dragging. Hold ⌘ to drag freely.")
             if controller.pattern.referenceImageID != nil {
                 Toggle(isOn: $controller.showReference) { Label("Photo", systemImage: "photo") }
-                    .help("Lay the original photo over the quilt")
+                    .help("Lay the original picture over the quilt")
             }
             Button { controller.canvasCommands.send(.fit) } label: {
                 Label("Zoom to Fit", systemImage: "arrow.up.left.and.arrow.down.right")
@@ -96,13 +101,14 @@ struct EmptyStateView: View {
                 .foregroundStyle(.secondary)
             Text("Start your quilt")
                 .font(.title2.bold())
-            Text("Import a photo of a quilt or pattern, or add shapes and blocks from the sidebar.")
+            Text("Paste a screenshot of a quilt pattern (take one with ⌃⇧⌘4), or add shapes and blocks from the sidebar.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 300)
             HStack {
-                Button("Import Photo…") { controller.choosePhoto() }
+                Button("Paste Screenshot") { controller.importFromClipboard() }
                     .buttonStyle(.borderedProminent)
+                Button("Choose a Picture…") { controller.choosePattern() }
                 Button("Add a Nine Patch") { controller.addBlock(.ninePatch) }
             }
         }

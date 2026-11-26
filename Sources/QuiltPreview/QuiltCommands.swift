@@ -7,8 +7,11 @@ struct QuiltCommands: Commands {
 
     var body: some Commands {
         CommandGroup(after: .importExport) {
-            Button("Import Quilt Photo…") { controller?.choosePhoto() }
+            Button("Import Pattern Picture…") { controller?.choosePattern() }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
+                .disabled(controller == nil)
+            Button("Import Screenshot from Clipboard") { controller?.importFromClipboard() }
+                .keyboardShortcut("v", modifiers: [.command, .shift])
                 .disabled(controller == nil)
             Button("Export Picture…") { controller?.exportPicture() }
                 .keyboardShortcut("e", modifiers: [.command, .shift])

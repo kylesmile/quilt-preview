@@ -174,12 +174,12 @@ struct QuiltInspector: View {
         }
 
         if pattern.referenceImageID != nil {
-            Section("Original Photo") {
-                Toggle("Lay photo over quilt", isOn: $controller.showReference)
+            Section("Original Picture") {
+                Toggle("Lay picture over quilt", isOn: $controller.showReference)
                 LabeledContent("Opacity") {
                     Slider(value: $controller.referenceOpacity, in: 0.1...1)
                 }
-                Button("Remove Photo", role: .destructive) { controller.removeReferencePhoto() }
+                Button("Remove Picture", role: .destructive) { controller.removeReferencePhoto() }
             }
         }
 
