@@ -2,25 +2,36 @@ import CoreGraphics
 import Foundation
 
 public enum PictureKind: String, CaseIterable, Identifiable, Sendable {
-    /// A photo of a real quilt or a printed, colored pattern. Smooths out noise.
+    /// A screenshot or digital drawing of a pattern: flat colors, crisp edges, maybe outlines.
+    case screenshot
+    /// A photo of a real quilt or a printed page. Smooths out noise and fabric texture.
     case photo
-    /// A crisp drawing, often with dark lines between pieces. Keeps thin lines intact.
-    case drawing
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .photo: "Photo of a quilt"
-        case .drawing: "Drawing with outlines"
+        case .screenshot: "Screenshot or drawing"
+        case .photo: "Photo of a real quilt"
         }
     }
 }
 
+/// The square grid most quilt patterns are laid out on.
+public struct PatternGrid: Equatable, Sendable {
+    public var columns: Int
+    public var rows: Int
+
+    public init(columns: Int, rows: Int) {
+        self.columns = columns
+        self.rows = rows
+    }
+}
+
 public struct ExtractionOptions: Equatable, Sendable {
-    public var kind: PictureKind = .photo
-    /// How many distinct fabrics to look for.
-    public var colorCount: Int = 6
+    public var kind: PictureKind = .screenshot
+    /// How many distinct fabrics to look for. `nil` counts them automatically.
+    public var colorCount: Int?
     /// Regions smaller than this share of the picture merge into their neighbours.
     public var minPieceFraction: Double = 0.0015
     /// How far (in working pixels) an outline may stray to become a straight edge.
@@ -29,6 +40,10 @@ public struct ExtractionOptions: Equatable, Sendable {
     public var quiltWidth: Double = 60
     /// Treat thin regions (outlines between pieces) as seams, not pieces.
     public var removeOutlines: Bool = true
+    /// Cut areas where same-colored pieces run together along the pattern grid.
+    public var splitAlongGrid: Bool = true
+    /// The pattern grid. `nil` finds it automatically.
+    public var grid: PatternGrid?
     /// Overrides the working resolution. Mostly for tests.
     public var maxDimension: Int?
 
@@ -43,13 +58,18 @@ public struct ExtractionResult: Sendable {
     public var pieces: [Piece]
     /// Quilt size in inches; the picture maps onto (0, 0, width, height).
     public var size: CGSize
+    /// How many fabrics were looked for.
+    public var colorCount: Int
+    /// The grid used to split same-colored areas, if any.
+    public var grid: PatternGrid?
 }
 
-/// Turns a picture of a quilt into editable pieces.
+/// Turns a picture of a quilt pattern into editable pieces.
 ///
 /// Steps: shrink the picture, group its colors (k-means in Lab space), find connected regions,
-/// fold specks and outlines into their neighbours, trace each region's edge, straighten it,
-/// then weld nearby corners so neighbouring pieces meet.
+/// fold specks and outlines into their neighbours, cut areas where same-colored pieces touch
+/// along the pattern grid, trace each region's edge, straighten it, then weld nearby corners
+/// so neighbouring pieces meet.
 public enum PieceExtractor {
     public static func extract(from image: CGImage, options: ExtractionOptions = ExtractionOptions()) -> ExtractionResult {
         var raster = Raster(image: image, maxDimension: options.workingDimension)
@@ -57,7 +77,8 @@ public enum PieceExtractor {
         let w = raster.width
         let h = raster.height
 
-        let clusters = kMeans(raster.pixels.map(lab), k: max(1, options.colorCount))
+        let k = options.colorCount ?? suggestedColorCount(raster.pixels, kind: options.kind)
+        let clusters = kMeans(raster.pixels.map(lab), k: max(1, k))
         var labels = clusters.labels
         if options.reducesNoise {
             labels = modeFilter(labels, width: w, height: h, classes: clusters.count)
@@ -65,30 +86,21 @@ public enum PieceExtractor {
         }
         let colors = meanColors(raster.pixels, labels: labels, classes: clusters.count)
 
-        var regions = labelRegions(labels, width: w, height: h)
         let minArea = max(4, Int(options.minPieceFraction * Double(w * h)))
-        let core = options.removeOutlines
-            ? coreCounts(regions.ids, width: w, height: h, radius: options.outlineRadius, count: regions.count)
-            : nil
-        var keep = [Bool](repeating: true, count: regions.count)
-        for c in 0..<regions.count {
-            if regions.areas[c] < minArea {
-                keep[c] = false
-            } else if let core, Double(core[c]) < Double(regions.areas[c]) * 0.05 {
-                keep[c] = false
+        var regions = labelRegions(labels, width: w, height: h)
+        var keep = prune(&regions, minArea: minArea, options: options, width: w, height: h)
+
+        var usedGrid: PatternGrid?
+        if options.splitAlongGrid, let lines = gridLines(labels, width: w, height: h, grid: options.grid) {
+            usedGrid = PatternGrid(columns: lines.xs.count + 1, rows: lines.ys.count + 1)
+            let merged = mergedRegions(regions, keep: keep, width: w, height: h)
+            if merged.contains(true) {
+                regions = split(regions, merged: merged, lines: lines, width: w, height: h)
+                keep = prune(&regions, minArea: minArea, options: options, width: w, height: h)
             }
         }
-        if !keep.contains(true), let largest = regions.areas.indices.max(by: { regions.areas[$0] < regions.areas[$1] }) {
-            keep[largest] = true
-        }
-        absorb(&regions.ids, keep: keep, width: w, height: h)
 
-        var starts = [Int](repeating: -1, count: regions.count)
-        for i in 0..<(w * h) {
-            let c = Int(regions.ids[i])
-            if starts[c] < 0 { starts[c] = i }
-        }
-
+        let starts = firstPixels(regions, width: w, height: h)
         var polygons: [[CGPoint]] = []
         var polygonLabels: [Int] = []
         for c in 0..<regions.count where keep[c] && starts[c] >= 0 {
@@ -118,7 +130,210 @@ public enum PieceExtractor {
         }
         // Big pieces first, so pieces enclosed by others draw on top.
         pieces.sort { $0.area > $1.area }
-        return ExtractionResult(pieces: pieces, size: CGSize(width: options.quiltWidth, height: Double(h) * unit))
+        return ExtractionResult(
+            pieces: pieces,
+            size: CGSize(width: options.quiltWidth, height: Double(h) * unit),
+            colorCount: clusters.count,
+            grid: usedGrid
+        )
+    }
+
+    /// The part of a screenshot that holds the pattern, without plain margins around it.
+    /// In image pixels, top-left origin.
+    public static func contentBounds(of image: CGImage) -> CGRect {
+        let full = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let raster = Raster(image: image, maxDimension: 400)
+        let w = raster.width
+        let h = raster.height
+        guard w > 4, h > 4 else { return full }
+
+        var border: [SIMD3<Float>] = []
+        for x in 0..<w {
+            border.append(raster.pixels[x])
+            border.append(raster.pixels[(h - 1) * w + x])
+        }
+        for y in 0..<h {
+            border.append(raster.pixels[y * w])
+            border.append(raster.pixels[y * w + w - 1])
+        }
+        var counts: [Int: Int] = [:]
+        for p in border { counts[bin(p), default: 0] += 1 }
+        guard let (top, n) = counts.max(by: { $0.value < $1.value }), Double(n) > Double(border.count) * 0.6 else {
+            return full
+        }
+        let margin = border.filter { bin($0) == top }
+        let background = margin.reduce(SIMD3<Float>(repeating: 0), +) / Float(margin.count)
+
+        var minX = w, minY = h, maxX = -1, maxY = -1
+        for y in 0..<h {
+            for x in 0..<w {
+                let d = raster.pixels[y * w + x] - background
+                if abs(d.x) + abs(d.y) + abs(d.z) > 0.12 {
+                    minX = min(minX, x)
+                    maxX = max(maxX, x)
+                    minY = min(minY, y)
+                    maxY = max(maxY, y)
+                }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return full }
+        let sx = Double(image.width) / Double(w)
+        let sy = Double(image.height) / Double(h)
+        let rect = CGRect(
+            x: (Double(minX) * sx).rounded(.down), y: (Double(minY) * sy).rounded(.down),
+            width: (Double(maxX - minX + 1) * sx).rounded(.up), height: (Double(maxY - minY + 1) * sy).rounded(.up)
+        ).intersection(full)
+        return rect.width * rect.height > full.width * full.height * 0.97 ? full : rect
+    }
+
+    // MARK: Fabric count
+
+    /// Counts the flat colors in a screenshot: colors covering a real share of the picture,
+    /// ignoring the blended pixels along edges. Photos get a fixed guess.
+    static func suggestedColorCount(_ pixels: [SIMD3<Float>], kind: PictureKind) -> Int {
+        guard kind == .screenshot, !pixels.isEmpty else { return 6 }
+        var counts = [Int](repeating: 0, count: 4096)
+        for p in pixels { counts[bin(p)] += 1 }
+        let threshold = max(1, pixels.count * 3 / 1000)
+        let common = counts.indices.filter { counts[$0] >= threshold }.sorted { counts[$0] > counts[$1] }
+        var kept: [Int] = []
+        for b in common where !kept.contains(where: { binDistance($0, b) <= 1 }) {
+            kept.append(b)
+        }
+        return min(16, max(2, kept.count))
+    }
+
+    /// A 4-bit-per-channel color bin.
+    static func bin(_ p: SIMD3<Float>) -> Int {
+        let r = min(15, max(0, Int(p.x * 16)))
+        let g = min(15, max(0, Int(p.y * 16)))
+        let b = min(15, max(0, Int(p.z * 16)))
+        return r << 8 | g << 4 | b
+    }
+
+    static func binDistance(_ a: Int, _ b: Int) -> Int {
+        max(abs((a >> 8) - (b >> 8)), abs(((a >> 4) & 15) - ((b >> 4) & 15)), abs((a & 15) - (b & 15)))
+    }
+
+    // MARK: Pattern grid
+
+    /// Interior cut positions: a cut at x lies between pixel columns x-1 and x.
+    struct GridLines {
+        var xs: [Int]
+        var ys: [Int]
+    }
+
+    /// Finds the pattern grid from where colors change, or places the requested one,
+    /// nudging each line onto the nearest strong edge.
+    static func gridLines(_ labels: [Int], width w: Int, height h: Int, grid: PatternGrid?) -> GridLines? {
+        var vertical = [Int](repeating: 0, count: w)
+        var horizontal = [Int](repeating: 0, count: h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let l = labels[y * w + x]
+                if x > 0, labels[y * w + x - 1] != l { vertical[x] += 1 }
+                if y > 0, labels[(y - 1) * w + x] != l { horizontal[y] += 1 }
+            }
+        }
+        let columns = grid?.columns ?? detectCount(vertical, crossLength: h)
+        let rows = grid?.rows ?? detectCount(horizontal, crossLength: w)
+        let xs = cuts(count: columns, profile: vertical)
+        let ys = cuts(count: rows, profile: horizontal)
+        return xs.isEmpty && ys.isEmpty ? nil : GridLines(xs: xs, ys: ys)
+    }
+
+    /// The finest even split of the picture whose lines nearly all fall on real edges.
+    static func detectCount(_ profile: [Int], crossLength: Int) -> Int {
+        let length = profile.count
+        var best = 1
+        for n in 2...48 {
+            let p = Double(length) / Double(n)
+            guard p >= 6 else { break }
+            var strong = 0
+            for k in 1..<n {
+                let c = Int((Double(k) * p).rounded())
+                let peak = (max(1, c - 2)...min(length - 1, c + 2)).map { profile[$0] }.max() ?? 0
+                if Double(peak) >= Double(crossLength) * 0.15 { strong += 1 }
+            }
+            if Double(strong) >= 0.85 * Double(n - 1) { best = n }
+        }
+        return best
+    }
+
+    static func cuts(count n: Int, profile: [Int]) -> [Int] {
+        let length = profile.count
+        guard n > 1, length > 2 else { return [] }
+        let p = Double(length) / Double(n)
+        return (1..<n).map { k in
+            let c = Int((Double(k) * p).rounded())
+            let window = max(1, c - 3)...min(length - 1, c + 3)
+            return window.max { profile[$0] < profile[$1] } ?? c
+        }
+    }
+
+    /// Regions that cover much less than their outline's convex hull: areas where several
+    /// same-colored pieces touch, or where a background surrounds other pieces.
+    static func mergedRegions(_ regions: Regions, keep: [Bool], width w: Int, height h: Int) -> [Bool] {
+        let starts = firstPixels(regions, width: w, height: h)
+        var areas = [Int](repeating: 0, count: regions.count)
+        for id in regions.ids { areas[Int(id)] += 1 }
+        return (0..<regions.count).map { c in
+            guard keep[c], starts[c] >= 0 else { return false }
+            let outline = traceOutline(regions.ids, width: w, height: h, id: Int32(c), startX: starts[c] % w, startY: starts[c] / w)
+            let hull = Geometry.area(Geometry.convexHull(outline))
+            return hull > 0 && Double(areas[c]) < hull * 0.88
+        }
+    }
+
+    /// Cuts merged regions along the grid lines; other regions stay whole.
+    static func split(_ regions: Regions, merged: [Bool], lines: GridLines, width w: Int, height h: Int) -> Regions {
+        var column = [Int](repeating: 0, count: w)
+        var row = [Int](repeating: 0, count: h)
+        for x in 0..<w { column[x] = lines.xs.filter { $0 <= x }.count }
+        for y in 0..<h { row[y] = lines.ys.filter { $0 <= y }.count }
+        let stride = lines.xs.count + 2
+        var keys = [Int](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let old = Int(regions.ids[y * w + x])
+                let cell = merged[old] ? row[y] * stride + column[x] + 1 : 0
+                keys[y * w + x] = old << 20 | cell
+            }
+        }
+        var result = labelRegions(keys, width: w, height: h)
+        result.labels = result.labels.map { regions.labels[$0 >> 20] }
+        return result
+    }
+
+    /// Marks specks and outlines for removal, then grows the remaining regions over them.
+    static func prune(_ regions: inout Regions, minArea: Int, options: ExtractionOptions, width w: Int, height h: Int) -> [Bool] {
+        var areas = [Int](repeating: 0, count: regions.count)
+        for id in regions.ids { areas[Int(id)] += 1 }
+        let core = options.removeOutlines
+            ? coreCounts(regions.ids, width: w, height: h, radius: options.outlineRadius, count: regions.count)
+            : nil
+        var keep = [Bool](repeating: true, count: regions.count)
+        for c in 0..<regions.count {
+            if areas[c] < minArea {
+                keep[c] = false
+            } else if let core, Double(core[c]) < Double(areas[c]) * 0.05 {
+                keep[c] = false
+            }
+        }
+        if !keep.contains(true), let largest = areas.indices.max(by: { areas[$0] < areas[$1] }) {
+            keep[largest] = true
+        }
+        absorb(&regions.ids, keep: keep, width: w, height: h)
+        return keep
+    }
+
+    static func firstPixels(_ regions: Regions, width w: Int, height h: Int) -> [Int] {
+        var starts = [Int](repeating: -1, count: regions.count)
+        for i in 0..<(w * h) {
+            let c = Int(regions.ids[i])
+            if starts[c] < 0 { starts[c] = i }
+        }
+        return starts
     }
 
     // MARK: Pixels

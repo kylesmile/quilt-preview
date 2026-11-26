@@ -156,6 +156,26 @@ public enum Geometry {
         return pts
     }
 
+    /// Convex hull (Andrew's monotone chain).
+    public static func convexHull(_ points: [CGPoint]) -> [CGPoint] {
+        let pts = points.sorted { $0.x == $1.x ? $0.y < $1.y : $0.x < $1.x }
+        guard pts.count > 2 else { return pts }
+        func cross(_ o: CGPoint, _ a: CGPoint, _ b: CGPoint) -> Double {
+            Double((a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x))
+        }
+        var lower: [CGPoint] = []
+        for p in pts {
+            while lower.count >= 2, cross(lower[lower.count - 2], lower[lower.count - 1], p) <= 0 { lower.removeLast() }
+            lower.append(p)
+        }
+        var upper: [CGPoint] = []
+        for p in pts.reversed() {
+            while upper.count >= 2, cross(upper[upper.count - 2], upper[upper.count - 1], p) <= 0 { upper.removeLast() }
+            upper.append(p)
+        }
+        return Array(lower.dropLast() + upper.dropLast())
+    }
+
     public static func path(_ points: [CGPoint]) -> CGPath {
         let path = CGMutablePath()
         guard points.count > 1 else { return path }

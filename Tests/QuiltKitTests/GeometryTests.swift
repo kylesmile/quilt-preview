@@ -68,6 +68,17 @@ struct GeometryTests {
         }
     }
 
+    @Suite("convexHull")
+    struct ConvexHull {
+        @Test("wraps an L shape in its outer corners") func lShape() {
+            let l = [
+                CGPoint(x: 0, y: 0), CGPoint(x: 10, y: 0), CGPoint(x: 10, y: 4),
+                CGPoint(x: 4, y: 4), CGPoint(x: 4, y: 10), CGPoint(x: 0, y: 10),
+            ]
+            #expect(Geometry.area(Geometry.convexHull(l)) == 82)
+        }
+    }
+
     @Suite("snap")
     struct Snap {
         @Test("rounds to the nearest grid line") func grid() {
