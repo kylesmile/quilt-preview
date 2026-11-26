@@ -19,7 +19,15 @@ Requires macOS 15 and Xcode.
 scripts/build_app.sh
 ```
 
-This writes `build/Quilt Preview.app`. Copy it to `/Applications` or send it to someone else. It is signed ad hoc, so the first launch on another Mac needs right-click → Open.
+This writes `build/Quilt Preview.app` for running on this Mac.
+
+## Release
+
+```bash
+scripts/package_release.sh
+```
+
+This writes `build/Quilt-Preview-<version>.dmg` for Apple silicon Macs on macOS 15 or later. It is signed ad hoc, so the first time it's opened macOS blocks it: open System Settings → Privacy & Security, scroll down, click **Open Anyway** next to Quilt Preview, and confirm. After that it opens normally. With an Apple Developer ID the script can sign and notarize instead; see the comments at the top of the script.
 
 ## Test
 
