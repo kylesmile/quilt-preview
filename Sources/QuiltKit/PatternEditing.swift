@@ -166,6 +166,29 @@ public extension Block {
         return Set(replacements.map(\.id))
     }
 
+    /// Moves every corner of the given pieces (all pieces when `ids` is nil) to the nearest
+    /// grid point. Repeated corners are merged, and pieces that collapse to nothing are removed.
+    /// Returns the IDs of the pieces that were removed.
+    @discardableResult
+    mutating func snapToGrid(_ size: Double, pieces ids: Set<UUID>? = nil) -> Set<UUID> {
+        guard size > 0 else { return [] }
+        var removed = Set<UUID>()
+        for i in pieces.indices where ids?.contains(pieces[i].id) ?? true {
+            var points: [CGPoint] = []
+            for p in pieces[i].points.map({ Geometry.tidy(Geometry.snap($0, toGrid: size)) }) where points.last != p {
+                points.append(p)
+            }
+            while points.count > 1, points.first == points.last { points.removeLast() }
+            if points.count < 3 || Geometry.area(points) < 1e-9 {
+                removed.insert(pieces[i].id)
+            } else {
+                pieces[i].points = points
+            }
+        }
+        remove(removed)
+        return removed
+    }
+
     /// Scales every piece, for when the block size changes.
     mutating func scaleAll(by factor: Double) {
         apply(CGAffineTransform(scaleX: factor, y: factor), to: Set(pieces.map(\.id)))

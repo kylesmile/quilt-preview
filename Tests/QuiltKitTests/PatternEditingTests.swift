@@ -118,6 +118,49 @@ struct PatternEditingTests {
         }
     }
 
+    @Suite("snapToGrid")
+    struct SnapToGrid {
+        static let wobbly = Piece(
+            points: [CGPoint(x: 0.1, y: -0.2), CGPoint(x: 9.8, y: 0.3), CGPoint(x: 10.2, y: 9.9), CGPoint(x: 0.4, y: 10.1)],
+            fabric: .standard
+        )
+
+        @Test("moves every corner to the nearest grid point") func corners() {
+            var b = pattern(Self.wobbly)
+            b.snapToGrid(1)
+            #expect(b.pieces[0].points == square)
+        }
+
+        @Test("snaps to a fractional grid") func half() {
+            var b = pattern(Piece(points: [CGPoint(x: 0.3, y: 0), CGPoint(x: 2.2, y: 0), CGPoint(x: 1.1, y: 1.6)], fabric: .standard))
+            b.snapToGrid(0.5)
+            #expect(b.pieces[0].points == [CGPoint(x: 0.5, y: 0), CGPoint(x: 2, y: 0), CGPoint(x: 1, y: 1.5)])
+        }
+
+        @Test("merges corners that land on the same point") func merge() {
+            var b = pattern(Piece(points: [CGPoint(x: 0, y: 0), CGPoint(x: 4, y: 0), CGPoint(x: 4.2, y: 0.1), CGPoint(x: 4, y: 4)], fabric: .standard))
+            b.snapToGrid(1)
+            #expect(b.pieces[0].points.count == 3)
+        }
+
+        @Test("removes pieces that collapse to nothing") func collapse() {
+            let sliver = Piece(points: [CGPoint(x: 0, y: 0), CGPoint(x: 0.2, y: 0.1), CGPoint(x: 0.1, y: 0.3)], fabric: .standard)
+            var b = pattern(box, sliver)
+            let removed = b.snapToGrid(1)
+            #expect(removed == [sliver.id])
+            #expect(b.pieces.map(\.id) == [box.id])
+        }
+
+        @Test("leaves other pieces alone when given a selection") func selection() {
+            var b = pattern(Self.wobbly, box)
+            var other = box
+            other.points = [CGPoint(x: 0.3, y: 0.3)] + box.points.dropFirst()
+            b.pieces[1] = other
+            b.snapToGrid(1, pieces: [Self.wobbly.id])
+            #expect(b.pieces[1].points == other.points)
+        }
+    }
+
     @Suite("replace")
     struct Replace {
         @Test("swaps one piece for several in the same place in the stack") func stacking() {

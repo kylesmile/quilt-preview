@@ -36,6 +36,9 @@ struct QuiltCommands: Commands {
                 .disabled(noSelection)
             Button("Flip Top to Bottom") { controller?.flipSelection(horizontally: false) }
                 .disabled(noSelection)
+            Button(noSelection ? "Snap Block to Grid" : "Snap Pieces to Grid") { controller?.snapCornersToGrid() }
+                .keyboardShortcut("g", modifiers: [.command, .option])
+                .disabled(controller?.currentBlockID == nil)
             Divider()
             Button("Cut Out Shape") { controller?.cutOutSelection() }
                 .keyboardShortcut("x", modifiers: [.command, .option])

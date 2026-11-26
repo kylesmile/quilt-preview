@@ -159,6 +159,8 @@ struct SelectionInspector: View {
             HStack {
                 Button("Smaller") { controller.scaleSelection(by: 0.9) }
                 Button("Larger") { controller.scaleSelection(by: 1.1) }
+                Button("Snap to Grid") { controller.snapCornersToGrid() }
+                    .help("Move every corner of the selected pieces to the nearest grid point")
             }
         }
 
@@ -235,6 +237,9 @@ struct BlockInspector: View {
                 ForEach(gridSizes, id: \.self) { Text(Self.label(for: $0)).tag($0) }
             }
             Toggle("Show neighbouring blocks", isOn: $controller.showNeighbors)
+            Button("Snap All Corners to Grid") { controller.snapCornersToGrid() }
+                .disabled(block.pieces.isEmpty)
+                .help("Move every corner in this block to the nearest grid point")
         }
 
         if block.referenceImageID != nil {

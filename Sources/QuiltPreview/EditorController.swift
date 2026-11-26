@@ -381,6 +381,17 @@ final class EditorController: ObservableObject {
         selection = all
     }
 
+    /// Moves corners onto the grid: of the selected pieces, or of the whole block when
+    /// nothing is selected. Pieces that collapse to nothing are removed.
+    func snapCornersToGrid() {
+        guard currentBlockID != nil else { return }
+        let ids: Set<UUID>? = hasSelection ? selection : nil
+        let grid = pattern.gridSize
+        var removed = Set<UUID>()
+        modifyBlock(ids == nil ? "Snap Block to Grid" : "Snap Pieces to Grid") { removed = $0.snapToGrid(grid, pieces: ids) }
+        selection.subtract(removed)
+    }
+
     func removeVertex(of id: UUID, at index: Int) {
         modifyBlock("Remove Corner") { $0.removeVertex(of: id, at: index) }
     }
