@@ -2,7 +2,7 @@
 
 A native macOS app for trying out quilt designs before cutting fabric.
 
-- **Import a photo** of a quilt or a pattern drawing. The app finds each piece, shows them over the photo, and lets you tune how many fabrics to look for, how much detail to keep, and how straight edges should be.
+- **Import a pattern screenshot.** Take one with ⌃⇧⌘4 and paste it (⇧⌘V), drop a picture on the window, or choose a file. The app trims plain margins, counts the fabrics, finds the grid the pattern is laid out on, and turns every piece into an editable shape. Crop by dragging across the picture, and adjust the fabric count, grid, detail and edge straightness while watching the result. Photos of real quilts work too, with less precision.
 - **Recolor any piece**: solid colors, drawn prints (stripes, dots, gingham, plaid, chevron, crosshatch, floral), or a photo of real fabric. Click a fabric in the sidebar to select every piece cut from it and change them all at once.
 - **Reshape pieces**: drag corner handles, double-click an edge to add a corner, Option-click a corner to remove it. Set exact sizes in inches.
 - **Build from scratch** with 16 basic shapes, 8 traditional blocks, or the Draw tool (click corner by corner). Duplicate, repeat in a grid, rotate, flip.

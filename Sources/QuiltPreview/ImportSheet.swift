@@ -86,6 +86,7 @@ struct ImportSheet: View {
                             } maximumValueLabel: {
                                 Text("More")
                             }
+                            .labelsHidden()
                         }
                         LabeledContent("Edges") {
                             Slider(value: $options.smoothing, in: 0.5...4) {
@@ -95,6 +96,7 @@ struct ImportSheet: View {
                             } maximumValueLabel: {
                                 Text("Straight")
                             }
+                            .labelsHidden()
                         }
                     }
                     Section("Size") {
