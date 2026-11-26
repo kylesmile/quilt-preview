@@ -207,6 +207,81 @@ struct PieceExtractorTests {
         }
     }
 
+    @Suite("with a small screenshot of a block drawn with seam lines")
+    struct SeamedScreenshot {
+        static let paleGreen = RGBA(hex: 0xE9F0CE)
+        static let teal = RGBA(hex: 0x05607F)
+
+        /// Like a pattern website's block diagram: 3×3 cells, a teal centre, pale green "house"
+        /// shapes pointing out from each side with white triangles beside their tips, white
+        /// corner squares, thin grey seams, smooth edges, a little white margin, only 260px wide.
+        static let image: CGImage = {
+            let size = 260, margin = 4.0, cell = 84.0
+            let ctx = CGContext(
+                data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            ctx.translateBy(x: 0, y: CGFloat(size))
+            ctx.scaleBy(x: 1, y: -1)
+            ctx.setFillColor(RGBA.white.cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: size, height: size))
+            func p(_ x: Double, _ y: Double) -> CGPoint { CGPoint(x: margin + x * cell, y: margin + y * cell) }
+            func turn(_ q: CGPoint, _ k: Int) -> CGPoint {
+                var x = (q.x - margin) / cell, y = (q.y - margin) / cell
+                for _ in 0..<k { (x, y) = (3 - y, x) }
+                return p(x, y)
+            }
+            var shapes: [([CGPoint], RGBA)] = [([p(1, 1), p(2, 1), p(2, 2), p(1, 2)], teal)]
+            for k in 0..<4 {
+                shapes.append(([p(0, 0), p(1, 0), p(1, 1), p(0, 1)].map { turn($0, k) }, .white))
+                shapes.append(([p(1, 1), p(1, 0.5), p(1.5, 0), p(2, 0.5), p(2, 1)].map { turn($0, k) }, paleGreen))
+                shapes.append(([p(1, 0), p(1.5, 0), p(1, 0.5)].map { turn($0, k) }, .white))
+                shapes.append(([p(1.5, 0), p(2, 0), p(2, 0.5)].map { turn($0, k) }, .white))
+            }
+            for (points, color) in shapes {
+                ctx.setFillColor(color.cgColor)
+                ctx.addLines(between: points)
+                ctx.closePath()
+                ctx.fillPath()
+            }
+            ctx.setStrokeColor(RGBA(hex: 0x9A9A9A).cgColor)
+            ctx.setLineWidth(1)
+            for (points, _) in shapes {
+                ctx.addLines(between: points)
+                ctx.closePath()
+            }
+            ctx.strokePath()
+            return ctx.makeImage()!
+        }()
+
+        static let result: ExtractionResult = {
+            let cropped = image.cropping(to: PieceExtractor.contentBounds(of: image))!
+            return PieceExtractor.extract(from: cropped, options: options(.screenshot, colors: nil, width: 12))
+        }()
+
+        @Test("finds every piece, including white ones that only seams separate") func count() {
+            #expect(Self.result.pieces.count == 17)
+        }
+
+        @Test("tells the pale green from the white, and ignores the seam grey") func fabrics() {
+            #expect(Self.result.colorCount == 3)
+            #expect(Self.result.pieces.filter { colorDistance($0.fabric.primary, Self.paleGreen) < 0.1 }.count == 4)
+        }
+
+        @Test("gives every piece its true number of corners") func corners() {
+            let counts = Dictionary(grouping: Self.result.pieces, by: \.points.count).mapValues(\.count)
+            #expect(counts == [3: 8, 4: 5, 5: 4])
+        }
+
+        @Test("lines corners up on sixths of the block") func aligned() {
+            #expect(Self.result.cornerDivisions == 6)
+            let onGrid = Self.result.pieces.flatMap(\.points).allSatisfy { p in
+                abs(p.x * 0.5 - (p.x * 0.5).rounded()) < 1e-6 && abs(p.y * 0.5 - (p.y * 0.5).rounded()) < 1e-6
+            }
+            #expect(onGrid)
+        }
+    }
+
     @Suite("contentBounds")
     struct ContentBounds {
         @Test("trims plain margins around the pattern") func trims() {

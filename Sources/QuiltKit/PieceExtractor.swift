@@ -64,6 +64,8 @@ public struct ExtractionOptions: Equatable, Sendable {
     public var gridSplitting: GridSplitting = .mergedAreas
     /// The pattern grid. `nil` finds it automatically.
     public var grid: PatternGrid?
+    /// Move corners onto the finest even grid most of them already sit on, so pieces meet exactly.
+    public var alignCorners: Bool = true
     /// Overrides the working resolution. Mostly for tests.
     public var maxDimension: Int?
 
@@ -81,6 +83,8 @@ public struct ExtractionResult: Sendable {
     public var colorCount: Int
     /// The grid used to split same-colored areas, if any.
     public var grid: PatternGrid?
+    /// How many parts each side was divided into when lining up corners, if they were.
+    public var cornerDivisions: Int?
 }
 
 /// Turns a picture of a quilt pattern into editable pieces.
@@ -91,23 +95,41 @@ public struct ExtractionResult: Sendable {
 /// so neighbouring pieces meet.
 public enum PieceExtractor {
     public static func extract(from image: CGImage, options: ExtractionOptions = ExtractionOptions()) -> ExtractionResult {
-        var raster = Raster(image: image, maxDimension: options.workingDimension)
+        var raster = Raster(
+            image: image,
+            maxDimension: options.workingDimension,
+            minDimension: options.kind == .screenshot ? 600 : 1
+        )
         if options.reducesNoise { raster.boxBlur() }
         let w = raster.width
         let h = raster.height
+        // Tolerances are in picture pixels; a small picture enlarged for tracing scales them up.
+        let smoothing = options.smoothing * max(1, raster.scale)
 
-        let k = options.colorCount ?? suggestedColorCount(raster.pixels, width: w, height: h, kind: options.kind)
-        let clusters = kMeans(raster.pixels.map(lab), k: max(1, k))
-        var labels = clusters.labels
-        if options.reducesNoise {
-            labels = modeFilter(labels, width: w, height: h, classes: clusters.count)
-            labels = modeFilter(labels, width: w, height: h, classes: clusters.count)
+        // Group pixels by color. Screenshots have a few exact flat colors: each pixel takes the
+        // nearest, and pixels far from all of them (seam lines, blended edges) are set apart.
+        // Photos vary too much for that, so they are clustered.
+        var labels: [Int]
+        let classes: Int
+        if options.kind == .screenshot {
+            // When outlines are kept as pieces, thin colors count as fabrics too.
+            let flat = flatColors(
+                raster.pixels, width: w, height: h, limit: options.colorCount,
+                scale: raster.scale, minimumPatch: options.removeOutlines ? 7 : 3
+            )
+            classes = flat.count
+            labels = nearestFlatColor(raster.pixels, flat: flat.map(lab), rejectLabel: classes)
+        } else {
+            let clusters = kMeans(raster.pixels.map(lab), k: max(1, options.colorCount ?? 6))
+            classes = clusters.count
+            labels = modeFilter(clusters.labels, width: w, height: h, classes: classes)
+            labels = modeFilter(labels, width: w, height: h, classes: classes)
         }
-        let colors = meanColors(raster.pixels, labels: labels, classes: clusters.count)
+        let colors = meanColors(raster.pixels, labels: labels, classes: classes)
         let colorLabels = labels
         // Thin lines (outlines, blended edge pixels) get a color of their own that is never kept,
         // so they still separate the pieces on either side, then those pieces grow over them.
-        let lineLabel = clusters.count
+        let lineLabel = classes
         if options.removeOutlines {
             let solid = solidPixels(labels, width: w, height: h, radius: 1)
             for i in labels.indices where !solid[i] { labels[i] = lineLabel }
@@ -135,17 +157,17 @@ public enum PieceExtractor {
         for c in 0..<regions.count where keep[c] && starts[c] >= 0 {
             let s = starts[c]
             let outline = traceOutline(regions.ids, width: w, height: h, id: Int32(c), startX: s % w, startY: s / w)
-            let simple = Geometry.simplifyClosed(outline, tolerance: options.smoothing)
+            let simple = Geometry.simplifyClosed(outline, tolerance: smoothing)
             if simple.count >= 3 {
                 polygons.append(simple)
                 polygonLabels.append(regions.labels[c])
             }
         }
-        weld(&polygons, tolerance: max(1.0, options.smoothing * 1.2))
+        weld(&polygons, tolerance: max(1.0, smoothing * 1.2))
         // Welding can leave small jogs beside shared corners; straighten once more.
-        let minEdge = max(4, options.smoothing * 3)
+        let minEdge = max(4, smoothing * 3)
         polygons = polygons.map {
-            Geometry.simplifyClosed(Geometry.removeShortEdges($0, minLength: minEdge), tolerance: options.smoothing)
+            Geometry.simplifyClosed(Geometry.removeShortEdges($0, minLength: minEdge), tolerance: smoothing)
         }
 
         let unit = options.quiltWidth / Double(w)
@@ -157,14 +179,54 @@ public enum PieceExtractor {
             guard Geometry.area(points) > 0 else { continue }
             pieces.append(Piece(points: points, fabric: .solid(colors[polygonLabels[i]])))
         }
+        let size = CGSize(width: options.quiltWidth, height: Double(h) * unit)
+        var divisions: Int?
+        if options.alignCorners, let aligned = alignCorners(pieces, size: size) {
+            pieces = aligned.pieces
+            divisions = aligned.divisions
+        }
         // Big pieces first, so pieces enclosed by others draw on top.
         pieces.sort { $0.area > $1.area }
         return ExtractionResult(
             pieces: pieces,
-            size: CGSize(width: options.quiltWidth, height: Double(h) * unit),
-            colorCount: clusters.count,
-            grid: usedGrid
+            size: size,
+            colorCount: classes,
+            grid: usedGrid,
+            cornerDivisions: divisions
         )
+    }
+
+    /// Finds the coarsest even division of the picture (2 to 24 parts a side) that nearly every
+    /// corner already sits close to, then moves corners onto it. Corners that sit well off the
+    /// grid, like points along a curve, stay where they are.
+    static func alignCorners(_ pieces: [Piece], size: CGSize) -> (pieces: [Piece], divisions: Int)? {
+        let corners = pieces.flatMap(\.points)
+        guard !corners.isEmpty, size.width > 0, size.height > 0 else { return nil }
+        func near(_ v: Double, step: Double) -> Bool {
+            abs(v - (v / step).rounded() * step) <= step * 0.2
+        }
+        for n in 2...24 {
+            let sx = Double(size.width) / Double(n)
+            let sy = Double(size.height) / Double(n)
+            let onGrid = corners.filter { near(Double($0.x), step: sx) && near(Double($0.y), step: sy) }.count
+            guard Double(onGrid) >= Double(corners.count) * 0.9 else { continue }
+            var aligned: [Piece] = []
+            for piece in pieces {
+                var points: [CGPoint] = []
+                for p in piece.points {
+                    let q = near(Double(p.x), step: sx) && near(Double(p.y), step: sy)
+                        ? Geometry.tidy(CGPoint(x: (Double(p.x) / sx).rounded() * sx, y: (Double(p.y) / sy).rounded() * sy))
+                        : p
+                    if points.last != q { points.append(q) }
+                }
+                while points.count > 1, points.first == points.last { points.removeLast() }
+                points = Geometry.simplifyClosed(points, tolerance: 1e-6)
+                guard points.count >= 3, Geometry.area(points) > 1e-6 else { continue }
+                aligned.append(Piece(id: piece.id, points: points, fabric: piece.fabric))
+            }
+            return (aligned, n)
+        }
+        return nil
     }
 
     /// The part of a screenshot that holds the pattern, without plain margins around it.
@@ -217,30 +279,74 @@ public enum PieceExtractor {
 
     // MARK: Fabric count
 
-    /// Counts the flat colors in a screenshot: colors covering a real share of the picture,
-    /// ignoring the blended pixels along edges. Photos get a fixed guess.
-    static func suggestedColorCount(_ pixels: [SIMD3<Float>], width w: Int, height h: Int, kind: PictureKind) -> Int {
-        guard kind == .screenshot, !pixels.isEmpty else { return 6 }
+    /// The flat colors of a screenshot, most common first: colors filling solid areas, ignoring
+    /// blended edges and thin lines. With `limit`, only that many. `scale` is working pixels per
+    /// picture pixel, so lines in an enlarged picture still count as thin.
+    static func flatColors(
+        _ pixels: [SIMD3<Float>], width w: Int, height h: Int, limit: Int?, scale: Double = 1, minimumPatch: Int = 7
+    ) -> [SIMD3<Float>] {
+        guard !pixels.isEmpty else { return [SIMD3(1, 1, 1)] }
         let bins = pixels.map(bin)
         var counts = [Int](repeating: 0, count: 4096)
-        // Only pixels inside flat areas count, so blended edges and thin lines don't.
+        var sums = [SIMD3<Float>](repeating: .zero, count: 4096)
+        // Only pixels in the middle of a patch of one color at least `minimumPatch` picture pixels
+        // across count, so seam lines, outlines and blended edges don't pass for fabrics.
+        let half = Double(minimumPatch / 2)
+        let r = minimumPatch <= 3 ? 1 : max(Int(half), Int((half * max(1, scale)).rounded()))
+        var runs = [Int](repeating: 0, count: w * h)
         for y in 0..<h {
+            var run = 0
             for x in 0..<w {
-                let b = bins[y * w + x]
-                if x > 0, bins[y * w + x - 1] != b { continue }
-                if x < w - 1, bins[y * w + x + 1] != b { continue }
-                if y > 0, bins[(y - 1) * w + x] != b { continue }
-                if y < h - 1, bins[(y + 1) * w + x] != b { continue }
-                counts[b] += 1
+                run = x > 0 && bins[y * w + x] == bins[y * w + x - 1] ? run + 1 : 1
+                runs[y * w + x] = run
             }
         }
-        let threshold = max(1, pixels.count * 3 / 1000)
-        let common = counts.indices.filter { counts[$0] >= threshold }.sorted { counts[$0] > counts[$1] }
-        var kept: [Int] = []
-        for b in common where !kept.contains(where: { binDistance($0, b) <= 1 }) {
-            kept.append(b)
+        // `runs` holds how many same-bin pixels end at each pixel along its row; a pixel is in a
+        // solid patch when the 2r+1 rows around it all have a run of 2r+1 ending r to its right.
+        for y in r..<max(r, h - r) {
+            for x in r..<max(r, w - r) {
+                let i = y * w + x
+                let b = bins[i]
+                var solid = true
+                for dy in -r...r {
+                    let j = (y + dy) * w + x + r
+                    if bins[j] != b || runs[j] < 2 * r + 1 {
+                        solid = false
+                        break
+                    }
+                }
+                guard solid else { continue }
+                counts[b] += 1
+                sums[b] += pixels[i]
+            }
         }
-        return min(16, max(2, kept.count))
+        // Bins close in color (one flat color split across a bin edge) join into one group.
+        var groups: [(color: SIMD3<Float>, lab: SIMD3<Float>, count: Int)] = []
+        for b in counts.indices.filter({ counts[$0] > 0 }).sorted(by: { counts[$0] > counts[$1] }) {
+            let color = sums[b] / Float(counts[b])
+            let l = lab(color)
+            if let g = groups.firstIndex(where: { distanceSquared($0.lab, l) < 36 }) {
+                let total = groups[g].count + counts[b]
+                let mixed = (groups[g].color * Float(groups[g].count) + color * Float(counts[b])) / Float(total)
+                groups[g] = (mixed, lab(mixed), total)
+            } else {
+                groups.append((color, l, counts[b]))
+            }
+        }
+        groups.sort { $0.count > $1.count }
+        let threshold = max(1, pixels.count * 3 / 1000)
+        var chosen = limit.map { Array(groups.prefix(max(1, $0))) } ?? groups.filter { $0.count >= threshold }
+        if chosen.isEmpty, let first = groups.first { chosen = [first] }
+        return Array(chosen.prefix(16)).map(\.color)
+    }
+
+    /// Labels each pixel with its nearest flat color, or `rejectLabel` when it's far from all of them.
+    static func nearestFlatColor(_ pixels: [SIMD3<Float>], flat: [SIMD3<Float>], rejectLabel: Int) -> [Int] {
+        pixels.map { p in
+            let l = lab(p)
+            let j = closest(l, flat)
+            return distanceSquared(l, flat[j]) <= 12 * 12 ? j : rejectLabel
+        }
     }
 
     /// A 4-bit-per-channel color bin.
@@ -386,11 +492,15 @@ public enum PieceExtractor {
     struct Raster {
         let width: Int
         let height: Int
+        /// Working pixels per picture pixel.
+        let scale: Double
         var pixels: [SIMD3<Float>]
 
-        init(image: CGImage, maxDimension: Int) {
+        init(image: CGImage, maxDimension: Int, minDimension: Int = 1) {
             let longest = max(image.width, image.height)
-            let scale = longest > maxDimension ? Double(maxDimension) / Double(longest) : 1
+            let scale = longest > maxDimension
+                ? Double(maxDimension) / Double(longest)
+                : longest < minDimension ? Double(minDimension) / Double(longest) : 1
             let w = max(1, Int((Double(image.width) * scale).rounded()))
             let h = max(1, Int((Double(image.height) * scale).rounded()))
             var bytes = [UInt8](repeating: 255, count: w * h * 4)
@@ -407,6 +517,7 @@ public enum PieceExtractor {
             }
             width = w
             height = h
+            self.scale = scale
             pixels = (0..<(w * h)).map { i in
                 SIMD3<Float>(Float(bytes[i * 4]), Float(bytes[i * 4 + 1]), Float(bytes[i * 4 + 2])) / 255
             }
@@ -522,7 +633,7 @@ public enum PieceExtractor {
     static func meanColors(_ pixels: [SIMD3<Float>], labels: [Int], classes: Int) -> [RGBA] {
         var sums = [SIMD3<Double>](repeating: .zero, count: classes)
         var counts = [Int](repeating: 0, count: classes)
-        for i in labels.indices {
+        for i in labels.indices where labels[i] < classes {
             let p = pixels[i]
             sums[labels[i]] += SIMD3<Double>(Double(p.x), Double(p.y), Double(p.z))
             counts[labels[i]] += 1
@@ -729,12 +840,12 @@ public enum PieceExtractor {
 
     // MARK: Helpers
 
-    private static func distanceSquared(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {
+    static func distanceSquared(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {
         let d = a - b
         return (d * d).sum()
     }
 
-    private static func closest(_ p: SIMD3<Float>, _ centers: [SIMD3<Float>]) -> Int {
+    static func closest(_ p: SIMD3<Float>, _ centers: [SIMD3<Float>]) -> Int {
         var best = 0
         var bestD = Float.infinity
         for j in centers.indices {
