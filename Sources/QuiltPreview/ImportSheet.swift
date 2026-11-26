@@ -74,8 +74,10 @@ struct ImportSheet: View {
                     Section("Finding Pieces") {
                         fabricsRow
                         Toggle("Ignore outlines between pieces", isOn: $options.removeOutlines)
-                        Toggle("Split same-color areas along the grid", isOn: $options.splitAlongGrid)
-                        if options.splitAlongGrid { gridRows }
+                        Picker("Split along grid", selection: $options.gridSplitting) {
+                            ForEach(GridSplitting.allCases) { Text($0.displayName).tag($0) }
+                        }
+                        if options.gridSplitting != .off { gridRows }
                         LabeledContent("Detail") {
                             Slider(value: $detail, in: 0...1) {
                                 Text("Detail")
@@ -237,7 +239,7 @@ struct ImportSheet: View {
                     renderer.strokeSeams(of: result.pieces, color: RGBA(1, 0.85, 0.1), width: 1.5 / unit, in: cg)
                 }
             }
-            if let grid = result.grid, options.splitAlongGrid {
+            if let grid = result.grid, options.gridSplitting != .off {
                 var lines = Path()
                 for c in 1..<max(grid.columns, 1) {
                     let x = cropRect.minX + cropRect.width * CGFloat(c) / CGFloat(grid.columns)

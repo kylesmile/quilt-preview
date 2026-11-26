@@ -168,13 +168,42 @@ struct PieceExtractorTests {
         }
 
         @Test("keeps every piece a triangle") func triangles() {
-            #expect(result.pieces.allSatisfy { $0.points.count == 3 })
+            let counts = result.pieces.map(\.points.count)
+            #expect(counts.allSatisfy { $0 == 3 }, "corner counts: \(Dictionary(grouping: counts, by: { $0 }).mapValues(\.count))")
         }
 
-        @Test("leaves the background whole when splitting is off") func noSplit() {
+        @Test("separates background triangles that touch only at a point, even without the grid") func noSplit() {
             var o = options(.screenshot, colors: nil, width: 36)
-            o.splitAlongGrid = false
-            #expect(PieceExtractor.extract(from: Self.image, options: o).pieces.count < 72)
+            o.gridSplitting = .off
+            #expect(PieceExtractor.extract(from: Self.image, options: o).pieces.count == 72)
+        }
+    }
+
+    @Suite("with a background shared by neighbouring squares")
+    struct SharedBackground {
+        /// Two navy squares in opposite corners of a 3×3 grid; the cream fills the rest as one area.
+        static let image = makeImage(width: 120, height: 120) { ctx in
+            fill(ctx, cream, CGRect(x: 0, y: 0, width: 120, height: 120))
+            fill(ctx, navy, CGRect(x: 0, y: 0, width: 40, height: 40))
+            fill(ctx, navy, CGRect(x: 80, y: 80, width: 40, height: 40))
+        }
+
+        static func split(_ mode: GridSplitting) -> Int {
+            var o = options(.screenshot, colors: nil, width: 36)
+            o.gridSplitting = mode
+            return PieceExtractor.extract(from: image, options: o).pieces.count
+        }
+
+        @Test("leaves the background whole when splitting is off") func off() {
+            #expect(Self.split(.off) == 3)
+        }
+
+        @Test("cuts the wrapped-around background into squares") func merged() {
+            #expect(Self.split(.mergedAreas) == 9)
+        }
+
+        @Test("cuts every square when asked") func every() {
+            #expect(Self.split(.everySquare) == 9)
         }
     }
 

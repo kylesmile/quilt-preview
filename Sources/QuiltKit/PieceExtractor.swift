@@ -17,6 +17,26 @@ public enum PictureKind: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// How to use the pattern grid to cut apart same-colored pieces that touch.
+public enum GridSplitting: String, CaseIterable, Identifiable, Sendable {
+    /// Leave every area whole.
+    case off
+    /// Cut only areas that clearly hold several pieces (concave or wrapped around others).
+    case mergedAreas
+    /// Cut every area into grid squares. Best for patterns made of one-square pieces.
+    case everySquare
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .off: "Don't split"
+        case .mergedAreas: "Where shapes run together"
+        case .everySquare: "Every grid square"
+        }
+    }
+}
+
 /// The square grid most quilt patterns are laid out on.
 public struct PatternGrid: Equatable, Sendable {
     public var columns: Int
@@ -41,7 +61,7 @@ public struct ExtractionOptions: Equatable, Sendable {
     /// Treat thin regions (outlines between pieces) as seams, not pieces.
     public var removeOutlines: Bool = true
     /// Cut areas where same-colored pieces run together along the pattern grid.
-    public var splitAlongGrid: Bool = true
+    public var gridSplitting: GridSplitting = .mergedAreas
     /// The pattern grid. `nil` finds it automatically.
     public var grid: PatternGrid?
     /// Overrides the working resolution. Mostly for tests.
@@ -51,7 +71,6 @@ public struct ExtractionOptions: Equatable, Sendable {
 
     var workingDimension: Int { maxDimension ?? (kind == .photo ? 480 : 900) }
     var reducesNoise: Bool { kind == .photo }
-    var outlineRadius: Int { kind == .photo ? 1 : 2 }
 }
 
 public struct ExtractionResult: Sendable {
@@ -77,7 +96,7 @@ public enum PieceExtractor {
         let w = raster.width
         let h = raster.height
 
-        let k = options.colorCount ?? suggestedColorCount(raster.pixels, kind: options.kind)
+        let k = options.colorCount ?? suggestedColorCount(raster.pixels, width: w, height: h, kind: options.kind)
         let clusters = kMeans(raster.pixels.map(lab), k: max(1, k))
         var labels = clusters.labels
         if options.reducesNoise {
@@ -85,18 +104,28 @@ public enum PieceExtractor {
             labels = modeFilter(labels, width: w, height: h, classes: clusters.count)
         }
         let colors = meanColors(raster.pixels, labels: labels, classes: clusters.count)
+        let colorLabels = labels
+        // Thin lines (outlines, blended edge pixels) get a color of their own that is never kept,
+        // so they still separate the pieces on either side, then those pieces grow over them.
+        let lineLabel = clusters.count
+        if options.removeOutlines {
+            let solid = solidPixels(labels, width: w, height: h, radius: 1)
+            for i in labels.indices where !solid[i] { labels[i] = lineLabel }
+        }
 
         let minArea = max(4, Int(options.minPieceFraction * Double(w * h)))
         var regions = labelRegions(labels, width: w, height: h)
-        var keep = prune(&regions, minArea: minArea, options: options, width: w, height: h)
+        var keep = prune(&regions, minArea: minArea, dropLabel: lineLabel, width: w, height: h)
 
         var usedGrid: PatternGrid?
-        if options.splitAlongGrid, let lines = gridLines(labels, width: w, height: h, grid: options.grid) {
+        if options.gridSplitting != .off, let lines = gridLines(colorLabels, width: w, height: h, grid: options.grid) {
             usedGrid = PatternGrid(columns: lines.xs.count + 1, rows: lines.ys.count + 1)
-            let merged = mergedRegions(regions, keep: keep, width: w, height: h)
+            let merged = options.gridSplitting == .everySquare
+                ? keep
+                : mergedRegions(regions, keep: keep, width: w, height: h)
             if merged.contains(true) {
                 regions = split(regions, merged: merged, lines: lines, width: w, height: h)
-                keep = prune(&regions, minArea: minArea, options: options, width: w, height: h)
+                keep = prune(&regions, minArea: minArea, dropLabel: lineLabel, width: w, height: h)
             }
         }
 
@@ -114,7 +143,7 @@ public enum PieceExtractor {
         }
         weld(&polygons, tolerance: max(1.0, options.smoothing * 1.2))
         // Welding can leave small jogs beside shared corners; straighten once more.
-        let minEdge = max(3, options.smoothing * 2.5)
+        let minEdge = max(4, options.smoothing * 3)
         polygons = polygons.map {
             Geometry.simplifyClosed(Geometry.removeShortEdges($0, minLength: minEdge), tolerance: options.smoothing)
         }
@@ -190,10 +219,21 @@ public enum PieceExtractor {
 
     /// Counts the flat colors in a screenshot: colors covering a real share of the picture,
     /// ignoring the blended pixels along edges. Photos get a fixed guess.
-    static func suggestedColorCount(_ pixels: [SIMD3<Float>], kind: PictureKind) -> Int {
+    static func suggestedColorCount(_ pixels: [SIMD3<Float>], width w: Int, height h: Int, kind: PictureKind) -> Int {
         guard kind == .screenshot, !pixels.isEmpty else { return 6 }
+        let bins = pixels.map(bin)
         var counts = [Int](repeating: 0, count: 4096)
-        for p in pixels { counts[bin(p)] += 1 }
+        // Only pixels inside flat areas count, so blended edges and thin lines don't.
+        for y in 0..<h {
+            for x in 0..<w {
+                let b = bins[y * w + x]
+                if x > 0, bins[y * w + x - 1] != b { continue }
+                if x < w - 1, bins[y * w + x + 1] != b { continue }
+                if y > 0, bins[(y - 1) * w + x] != b { continue }
+                if y < h - 1, bins[(y + 1) * w + x] != b { continue }
+                counts[b] += 1
+            }
+        }
         let threshold = max(1, pixels.count * 3 / 1000)
         let common = counts.indices.filter { counts[$0] >= threshold }.sorted { counts[$0] > counts[$1] }
         var kept: [Int] = []
@@ -242,22 +282,34 @@ public enum PieceExtractor {
         return xs.isEmpty && ys.isEmpty ? nil : GridLines(xs: xs, ys: ys)
     }
 
-    /// The finest even split of the picture whose lines nearly all fall on real edges.
+    /// The coarsest even split of the picture that has a line at (nearly) every long straight edge.
+    /// Lines may cross plain areas, since neighbouring blocks often share a background.
     static func detectCount(_ profile: [Int], crossLength: Int) -> Int {
         let length = profile.count
-        var best = 1
+        let strong = Double(crossLength) * 0.15
+        var edges: [Double] = []
+        var x = 3
+        while x < length - 3 {
+            if Double(profile[x]) >= strong {
+                var end = x
+                while end + 1 < length - 3, Double(profile[end + 1]) >= strong { end += 1 }
+                edges.append(Double(x + end) / 2)
+                x = end + 1
+            } else {
+                x += 1
+            }
+        }
+        guard !edges.isEmpty else { return 1 }
         for n in 2...48 {
             let p = Double(length) / Double(n)
             guard p >= 6 else { break }
-            var strong = 0
-            for k in 1..<n {
-                let c = Int((Double(k) * p).rounded())
-                let peak = (max(1, c - 2)...min(length - 1, c + 2)).map { profile[$0] }.max() ?? 0
-                if Double(peak) >= Double(crossLength) * 0.15 { strong += 1 }
+            let explained = edges.filter { e in
+                let k = (e / p).rounded()
+                return k >= 1 && k < Double(n) && abs(e - k * p) <= 2.5
             }
-            if Double(strong) >= 0.85 * Double(n - 1) { best = n }
+            if Double(explained.count) >= 0.9 * Double(edges.count) { return n }
         }
-        return best
+        return 1
     }
 
     static func cuts(count n: Int, profile: [Int]) -> [Int] {
@@ -305,20 +357,13 @@ public enum PieceExtractor {
         return result
     }
 
-    /// Marks specks and outlines for removal, then grows the remaining regions over them.
-    static func prune(_ regions: inout Regions, minArea: Int, options: ExtractionOptions, width w: Int, height h: Int) -> [Bool] {
+    /// Marks specks for removal, then grows the remaining regions over them.
+    static func prune(_ regions: inout Regions, minArea: Int, dropLabel: Int, width w: Int, height h: Int) -> [Bool] {
         var areas = [Int](repeating: 0, count: regions.count)
         for id in regions.ids { areas[Int(id)] += 1 }
-        let core = options.removeOutlines
-            ? coreCounts(regions.ids, width: w, height: h, radius: options.outlineRadius, count: regions.count)
-            : nil
         var keep = [Bool](repeating: true, count: regions.count)
-        for c in 0..<regions.count {
-            if areas[c] < minArea {
-                keep[c] = false
-            } else if let core, Double(core[c]) < Double(areas[c]) * 0.05 {
-                keep[c] = false
-            }
+        for c in 0..<regions.count where areas[c] < minArea || regions.labels[c] == dropLabel {
+            keep[c] = false
         }
         if !keep.contains(true), let largest = areas.indices.max(by: { areas[$0] < areas[$1] }) {
             keep[largest] = true
@@ -525,30 +570,49 @@ public enum PieceExtractor {
         return Regions(ids: ids, areas: areas, labels: regionLabels)
     }
 
-    /// Per region, how many pixels have a full square of same-region pixels around them.
-    /// Outlines and thin lines have almost none.
-    static func coreCounts(_ ids: [Int32], width w: Int, height h: Int, radius r: Int, count: Int) -> [Int] {
-        var core = [Int](repeating: 0, count: count)
+    /// Pixels that lie in a patch of their own color at least `2 * radius + 1` pixels across.
+    /// The rest are lines, slivers and blended edges.
+    static func solidPixels(_ labels: [Int], width w: Int, height h: Int, radius r: Int) -> [Bool] {
+        let n = w * h
+        var core = [Bool](repeating: false, count: n)
         for y in 0..<h {
             for x in 0..<w {
-                let id = ids[y * w + x]
-                var solid = true
+                let l = labels[y * w + x]
+                var all = true
                 scan: for dy in -r...r {
                     let yy = y + dy
                     guard yy >= 0, yy < h else { continue }
                     for dx in -r...r {
                         let xx = x + dx
                         guard xx >= 0, xx < w else { continue }
-                        if ids[yy * w + xx] != id {
-                            solid = false
+                        if labels[yy * w + xx] != l {
+                            all = false
                             break scan
                         }
                     }
                 }
-                if solid { core[Int(id)] += 1 }
+                core[y * w + x] = all
             }
         }
-        return core
+        var solid = [Bool](repeating: false, count: n)
+        for y in 0..<h {
+            for x in 0..<w {
+                let l = labels[y * w + x]
+                scan: for dy in -r...r {
+                    let yy = y + dy
+                    guard yy >= 0, yy < h else { continue }
+                    for dx in -r...r {
+                        let xx = x + dx
+                        guard xx >= 0, xx < w else { continue }
+                        if core[yy * w + xx], labels[yy * w + xx] == l {
+                            solid[y * w + x] = true
+                            break scan
+                        }
+                    }
+                }
+            }
+        }
+        return solid
     }
 
     /// Grows kept regions into the pixels of dropped ones, evenly from every side.
