@@ -64,7 +64,8 @@ public struct ExtractionOptions: Equatable, Sendable {
     public var gridSplitting: GridSplitting = .mergedAreas
     /// The pattern grid. `nil` finds it automatically.
     public var grid: PatternGrid?
-    /// Move corners onto the finest even grid most of them already sit on, so pieces meet exactly.
+    /// Line up corners that are nearly in line, and stretch the result so the block's outer edge
+    /// fills the block, so pieces meet exactly.
     public var alignCorners: Bool = true
     /// Overrides the working resolution. Mostly for tests.
     public var maxDimension: Int?
@@ -83,8 +84,8 @@ public struct ExtractionResult: Sendable {
     public var colorCount: Int
     /// The grid used to split same-colored areas, if any.
     public var grid: PatternGrid?
-    /// How many parts each side was divided into when lining up corners, if they were.
-    public var cornerDivisions: Int?
+    /// Whether corners were lined up.
+    public var linedUp: Bool = false
 }
 
 /// Turns a picture of a quilt pattern into editable pieces.
@@ -126,7 +127,6 @@ public enum PieceExtractor {
             labels = modeFilter(labels, width: w, height: h, classes: classes)
         }
         let colors = meanColors(raster.pixels, labels: labels, classes: classes)
-        let colorLabels = labels
         // Thin lines (outlines, blended edge pixels) get a color of their own that is never kept,
         // so they still separate the pieces on either side, then those pieces grow over them.
         let lineLabel = classes
@@ -139,8 +139,16 @@ public enum PieceExtractor {
         var regions = labelRegions(labels, width: w, height: h)
         var keep = prune(&regions, minArea: minArea, dropLabel: lineLabel, width: w, height: h)
 
+        // Same-colored pieces that touch only through a narrow strip (two white triangles joined
+        // by a thin white border around a point) are parted where the strip is narrowest.
+        let neck = max(2, Int((2.5 * max(1, raster.scale)).rounded()))
+        if let parted = splitNecks(regions, keep: keep, radius: neck, minArea: minArea, width: w, height: h) {
+            regions = parted
+            keep = prune(&regions, minArea: minArea, dropLabel: lineLabel, width: w, height: h)
+        }
+
         var usedGrid: PatternGrid?
-        if options.gridSplitting != .off, let lines = gridLines(colorLabels, width: w, height: h, grid: options.grid) {
+        if options.gridSplitting != .off, let lines = gridLines(regions.ids.map(Int.init), width: w, height: h, grid: options.grid) {
             usedGrid = PatternGrid(columns: lines.xs.count + 1, rows: lines.ys.count + 1)
             let merged = options.gridSplitting == .everySquare
                 ? keep
@@ -157,7 +165,7 @@ public enum PieceExtractor {
         for c in 0..<regions.count where keep[c] && starts[c] >= 0 {
             let s = starts[c]
             let outline = traceOutline(regions.ids, width: w, height: h, id: Int32(c), startX: s % w, startY: s / w)
-            let simple = Geometry.simplifyClosed(outline, tolerance: smoothing)
+            let simple = Geometry.fittedCorners(outline, tolerance: smoothing)
             if simple.count >= 3 {
                 polygons.append(simple)
                 polygonLabels.append(regions.labels[c])
@@ -180,10 +188,13 @@ public enum PieceExtractor {
             pieces.append(Piece(points: points, fabric: .solid(colors[polygonLabels[i]])))
         }
         let size = CGSize(width: options.quiltWidth, height: Double(h) * unit)
-        var divisions: Int?
-        if options.alignCorners, let aligned = alignCorners(pieces, size: size) {
-            pieces = aligned.pieces
-            divisions = aligned.divisions
+        var linedUp = false
+        // Corners within a couple of picture pixels of each other line up; small deliberate
+        // gaps (a white border around a shape) are bigger than that and survive.
+        let pixel = options.quiltWidth / (Double(w) / raster.scale)
+        if options.alignCorners, let aligned = alignCorners(pieces, size: size, tolerance: 2 * pixel) {
+            pieces = mendJoins(aligned, tolerance: 2.75 * pixel)
+            linedUp = true
         }
         // Big pieces first, so pieces enclosed by others draw on top.
         pieces.sort { $0.area > $1.area }
@@ -192,41 +203,196 @@ public enum PieceExtractor {
             size: size,
             colorCount: classes,
             grid: usedGrid,
-            cornerDivisions: divisions
+            linedUp: linedUp
         )
     }
 
-    /// Finds the coarsest even division of the picture (2 to 24 parts a side) that nearly every
-    /// corner already sits close to, then moves corners onto it. Corners that sit well off the
-    /// grid, like points along a curve, stay where they are.
-    static func alignCorners(_ pieces: [Piece], size: CGSize) -> (pieces: [Piece], divisions: Int)? {
+    /// Lines up corners: x positions within `tolerance` of each other become one, and likewise y,
+    /// so edges that should be shared or straight come out exactly so. Then the drawing is
+    /// stretched so its outer edge (the outermost lines most corners sit on) fills `size`.
+    static func alignCorners(_ pieces: [Piece], size: CGSize, tolerance: Double) -> [Piece]? {
         let corners = pieces.flatMap(\.points)
-        guard !corners.isEmpty, size.width > 0, size.height > 0 else { return nil }
-        func near(_ v: Double, step: Double) -> Bool {
-            abs(v - (v / step).rounded() * step) <= step * 0.2
+        guard corners.count >= 3, size.width > 0, size.height > 0, tolerance > 0 else { return nil }
+        let xLines = lines(corners.map { Double($0.x) }, tolerance: tolerance)
+        let yLines = lines(corners.map { Double($0.y) }, tolerance: tolerance)
+        func edges(_ lines: [(position: Double, count: Int)], length: Double) -> (Double, Double) {
+            // The block's edge is the outermost line shared by a few corners, not a stray point.
+            let busy = lines.filter { $0.count >= 3 }
+            let lo = busy.first?.position ?? 0
+            let hi = busy.last?.position ?? length
+            return hi - lo > length * 0.5 ? (lo, hi) : (0, length)
         }
-        for n in 2...24 {
-            let sx = Double(size.width) / Double(n)
-            let sy = Double(size.height) / Double(n)
-            let onGrid = corners.filter { near(Double($0.x), step: sx) && near(Double($0.y), step: sy) }.count
-            guard Double(onGrid) >= Double(corners.count) * 0.9 else { continue }
-            var aligned: [Piece] = []
-            for piece in pieces {
-                var points: [CGPoint] = []
-                for p in piece.points {
-                    let q = near(Double(p.x), step: sx) && near(Double(p.y), step: sy)
-                        ? Geometry.tidy(CGPoint(x: (Double(p.x) / sx).rounded() * sx, y: (Double(p.y) / sy).rounded() * sy))
-                        : p
-                    if points.last != q { points.append(q) }
-                }
-                while points.count > 1, points.first == points.last { points.removeLast() }
-                points = Geometry.simplifyClosed(points, tolerance: 1e-6)
-                guard points.count >= 3, Geometry.area(points) > 1e-6 else { continue }
-                aligned.append(Piece(id: piece.id, points: points, fabric: piece.fabric))
+        let (x0, x1) = edges(xLines, length: Double(size.width))
+        let (y0, y1) = edges(yLines, length: Double(size.height))
+        func place(_ v: Double, _ lines: [(position: Double, count: Int)], _ lo: Double, _ hi: Double, _ length: Double) -> Double {
+            let snapped = lines.min { abs($0.position - v) < abs($1.position - v) }.map { abs($0.position - v) <= tolerance ? $0.position : v } ?? v
+            let mapped = (snapped - lo) / (hi - lo) * length
+            return min(length, max(0, (mapped * 10_000).rounded() / 10_000))
+        }
+        var aligned: [Piece] = []
+        for piece in pieces {
+            var points: [CGPoint] = []
+            for p in piece.points {
+                let q = CGPoint(
+                    x: place(Double(p.x), xLines, x0, x1, Double(size.width)),
+                    y: place(Double(p.y), yLines, y0, y1, Double(size.height))
+                )
+                if points.last != q { points.append(q) }
             }
-            return (aligned, n)
+            while points.count > 1, points.first == points.last { points.removeLast() }
+            points = Geometry.simplifyClosed(points, tolerance: 1e-6)
+            guard points.count >= 3, Geometry.area(points) > 1e-6 else { continue }
+            aligned.append(Piece(id: piece.id, points: points, fabric: piece.fabric))
         }
-        return nil
+        return aligned
+    }
+
+    /// Makes neighbouring pieces meet exactly: corners move onto a nearby corner of another piece
+    /// (one more pieces share, when there's a choice), and a corner of one piece lying on another's
+    /// edge is added to that edge.
+    static func mendJoins(_ pieces: [Piece], tolerance: Double) -> [Piece] {
+        var result = pieces
+        func key(_ p: CGPoint) -> CGPoint { Geometry.tidy(p) }
+        var shared: [CGPoint: Int] = [:]
+        for piece in result {
+            for p in Set(piece.points.map(key)) { shared[p, default: 0] += 1 }
+        }
+        // Corners onto corners.
+        for i in result.indices {
+            let own = Set(result[i].points.map(key))
+            let others = shared.filter { !own.contains($0.key) || $0.value > 1 }
+            result[i].points = result[i].points.map { p in
+                let near = others.filter { $0.key != key(p) && Geometry.distance($0.key, p) <= tolerance }
+                guard let best = near.max(by: {
+                    $0.value != $1.value ? $0.value < $1.value : Geometry.distance($0.key, p) > Geometry.distance($1.key, p)
+                }) else { return p }
+                // Only move toward a corner at least as widely shared as this one.
+                return best.value >= (shared[key(p)] ?? 1) ? best.key : p
+            }
+        }
+        // Corners onto edges.
+        let corners = Set(result.flatMap { $0.points.map(key) })
+        for i in result.indices {
+            let pts = result[i].points
+            var out: [CGPoint] = []
+            for k in pts.indices {
+                let a = pts[k]
+                let b = pts[(k + 1) % pts.count]
+                out.append(a)
+                let between = corners
+                    .filter { $0 != key(a) && $0 != key(b) }
+                    .compactMap { c -> (Double, CGPoint)? in
+                        let hit = Geometry.distance(from: c, toSegment: a, b)
+                        return hit.distance <= tolerance && hit.t > 0.02 && hit.t < 0.98 ? (hit.t, c) : nil
+                    }
+                    .sorted { $0.0 < $1.0 }
+                out.append(contentsOf: between.map(\.1))
+            }
+            var cleaned: [CGPoint] = []
+            for p in out where cleaned.last.map({ Geometry.distance($0, p) > 1e-6 }) ?? true { cleaned.append(p) }
+            while cleaned.count > 1, let f = cleaned.first, let l = cleaned.last, Geometry.distance(f, l) <= 1e-6 { cleaned.removeLast() }
+            result[i].points = Geometry.simplifyClosed(cleaned, tolerance: 1e-6)
+        }
+        return result.filter { $0.points.count >= 3 && Geometry.area($0.points) > 1e-6 }
+    }
+
+    /// Groups nearby positions: each group spans at most `tolerance` and sits at its members' mean.
+    static func lines(_ values: [Double], tolerance: Double) -> [(position: Double, count: Int)] {
+        var groups: [(first: Double, sum: Double, count: Int)] = []
+        for v in values.sorted() {
+            if let last = groups.last, v - last.first <= tolerance {
+                groups[groups.count - 1] = (last.first, last.sum + v, last.count + 1)
+            } else {
+                groups.append((v, v, 1))
+            }
+        }
+        return groups.map { ($0.sum / Double($0.count), $0.count) }
+    }
+
+    /// Parts regions that pinch down to a strip narrower than `2 * radius + 1` pixels into the
+    /// solid lumps on either side, dividing the strip between them. Returns `nil` when no region
+    /// needs parting.
+    static func splitNecks(_ regions: Regions, keep: [Bool], radius r: Int, minArea: Int, width w: Int, height h: Int) -> Regions? {
+        let ids = regions.ids
+        let n = w * h
+        // Core pixels sit in a full (2r+1)-square of their own region.
+        var runs = [Int](repeating: 0, count: n)
+        for y in 0..<h {
+            var run = 0
+            for x in 0..<w {
+                run = x > 0 && ids[y * w + x] == ids[y * w + x - 1] ? run + 1 : 1
+                runs[y * w + x] = run
+            }
+        }
+        var core = [Int](repeating: -1, count: n)
+        for y in r..<max(r, h - r) {
+            for x in r..<max(r, w - r) {
+                let id = ids[y * w + x]
+                var solid = true
+                for dy in -r...r {
+                    let j = (y + dy) * w + x + r
+                    if ids[j] != id || runs[j] < 2 * r + 1 {
+                        solid = false
+                        break
+                    }
+                }
+                if solid { core[y * w + x] = Int(id) }
+            }
+        }
+        // Separate lumps of core within each region.
+        let lumps = labelRegions(core, width: w, height: h)
+        var bigLumps = [[Int32]](repeating: [], count: regions.count)
+        for l in 0..<lumps.count where lumps.labels[l] >= 0 && lumps.areas[l] >= max(4, minArea / 2) {
+            bigLumps[lumps.labels[l]].append(Int32(l))
+        }
+        let parted = (0..<regions.count).map { keep[$0] && bigLumps[$0].count >= 2 }
+        guard parted.contains(true) else { return nil }
+
+        // New region per lump of a parted region; other regions keep one region each.
+        var newIDs = [Int32](repeating: -1, count: n)
+        var lumpRegion = [Int32: Int32]()
+        var regionLabels: [Int] = []
+        var wholeRegion = [Int32](repeating: -1, count: regions.count)
+        for c in 0..<regions.count {
+            if parted[c] {
+                for l in bigLumps[c] {
+                    lumpRegion[l] = Int32(regionLabels.count)
+                    regionLabels.append(regions.labels[c])
+                }
+            } else {
+                wholeRegion[c] = Int32(regionLabels.count)
+                regionLabels.append(regions.labels[c])
+            }
+        }
+        var queue: [Int] = []
+        for i in 0..<n {
+            let c = Int(ids[i])
+            if !parted[c] {
+                newIDs[i] = wholeRegion[c]
+            } else if let lump = lumpRegion[lumps.ids[i]], core[i] >= 0 {
+                newIDs[i] = lump
+                queue.append(i)
+            }
+        }
+        // Grow each lump through the rest of its own region.
+        var head = 0
+        while head < queue.count {
+            let i = queue[head]
+            head += 1
+            let x = i % w
+            for j in [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i - w, i + w]
+            where j >= 0 && j < n && newIDs[j] < 0 && ids[j] == ids[i] {
+                newIDs[j] = newIDs[i]
+                queue.append(j)
+            }
+        }
+        // Anything cut off from every lump joins the region's first lump.
+        for i in 0..<n where newIDs[i] < 0 {
+            newIDs[i] = lumpRegion[bigLumps[Int(ids[i])].first ?? 0] ?? 0
+        }
+        var areas = [Int](repeating: 0, count: regionLabels.count)
+        for id in newIDs { areas[Int(id)] += 1 }
+        return Regions(ids: newIDs, areas: areas, labels: regionLabels)
     }
 
     /// The part of a screenshot that holds the pattern, without plain margins around it.

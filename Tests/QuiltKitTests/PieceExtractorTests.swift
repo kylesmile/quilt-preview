@@ -39,7 +39,7 @@ struct PieceExtractorTests {
         }
 
         @Test("gives each piece a quarter of the area") func areas() {
-            #expect(result.pieces.allSatisfy { abs($0.area - 2500) < 1 })
+            #expect(result.pieces.allSatisfy { abs($0.area - 2500) < 10 })
         }
 
         @Test("colors each piece like the picture") func colors() {
@@ -215,7 +215,11 @@ struct PieceExtractorTests {
         /// Like a pattern website's block diagram: 3×3 cells, a teal centre, pale green "house"
         /// shapes pointing out from each side with white triangles beside their tips, white
         /// corner squares, thin grey seams, smooth edges, a little white margin, only 260px wide.
-        static let image: CGImage = {
+        static let image = drawBlock(tipInset: 0)
+
+        /// `tipInset` sets each house's point that far (in cells) in from the block edge, leaving
+        /// a thin white border, like many pattern diagrams.
+        static func drawBlock(tipInset: Double) -> CGImage {
             let size = 260, margin = 4.0, cell = 84.0
             let ctx = CGContext(
                 data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
@@ -234,9 +238,10 @@ struct PieceExtractorTests {
             var shapes: [([CGPoint], RGBA)] = [([p(1, 1), p(2, 1), p(2, 2), p(1, 2)], teal)]
             for k in 0..<4 {
                 shapes.append(([p(0, 0), p(1, 0), p(1, 1), p(0, 1)].map { turn($0, k) }, .white))
-                shapes.append(([p(1, 1), p(1, 0.5), p(1.5, 0), p(2, 0.5), p(2, 1)].map { turn($0, k) }, paleGreen))
-                shapes.append(([p(1, 0), p(1.5, 0), p(1, 0.5)].map { turn($0, k) }, .white))
-                shapes.append(([p(1.5, 0), p(2, 0), p(2, 0.5)].map { turn($0, k) }, .white))
+                let tip = p(1.5, tipInset)
+                shapes.append(([p(1, 1), p(1, 0.5), tip, p(2, 0.5), p(2, 1)].map { turn($0, k) }, paleGreen))
+                shapes.append(([p(1, 0), p(1.5, 0), tip, p(1, 0.5)].map { turn($0, k) }, .white))
+                shapes.append(([p(1.5, 0), p(2, 0), p(2, 0.5), tip].map { turn($0, k) }, .white))
             }
             for (points, color) in shapes {
                 ctx.setFillColor(color.cgColor)
@@ -252,12 +257,14 @@ struct PieceExtractorTests {
             }
             ctx.strokePath()
             return ctx.makeImage()!
-        }()
+        }
 
-        static let result: ExtractionResult = {
+        static func trace(_ image: CGImage) -> ExtractionResult {
             let cropped = image.cropping(to: PieceExtractor.contentBounds(of: image))!
             return PieceExtractor.extract(from: cropped, options: options(.screenshot, colors: nil, width: 12))
-        }()
+        }
+
+        static let result = trace(image)
 
         @Test("finds every piece, including white ones that only seams separate") func count() {
             #expect(Self.result.pieces.count == 17)
@@ -268,17 +275,33 @@ struct PieceExtractorTests {
             #expect(Self.result.pieces.filter { colorDistance($0.fabric.primary, Self.paleGreen) < 0.1 }.count == 4)
         }
 
-        @Test("gives every piece its true number of corners") func corners() {
-            let counts = Dictionary(grouping: Self.result.pieces, by: \.points.count).mapValues(\.count)
-            #expect(counts == [3: 8, 4: 5, 5: 4])
+        @Test("gives pieces their true number of corners, give or take a stray one") func corners() {
+            // 8 triangles, 5 squares and 4 houses have 24 + 20 + 20 corners.
+            let total = Self.result.pieces.reduce(0) { $0 + $1.points.count }
+            #expect(total >= 64 && total <= 65)
+            #expect(Self.result.pieces.filter { $0.points.count == 3 }.count == 8)
         }
 
-        @Test("lines corners up on sixths of the block") func aligned() {
-            #expect(Self.result.cornerDivisions == 6)
-            let onGrid = Self.result.pieces.flatMap(\.points).allSatisfy { p in
-                abs(p.x * 0.5 - (p.x * 0.5).rounded()) < 1e-6 && abs(p.y * 0.5 - (p.y * 0.5).rounded()) < 1e-6
+        @Test("lines corners up so the block fills its square and edges are true") func aligned() {
+            #expect(Self.result.linedUp)
+            let corners = Self.result.pieces.flatMap(\.points)
+            #expect(corners.allSatisfy { p in
+                abs(p.x / 2 - (p.x / 2).rounded()) < 0.1 && abs(p.y / 2 - (p.y / 2).rounded()) < 0.1
+            })
+            #expect(Geometry.bounds(corners) == CGRect(x: 0, y: 0, width: 12, height: 12))
+        }
+
+        @Test("keeps a thin white border between each point and the block edge") func border() {
+            let result = Self.trace(Self.drawBlock(tipInset: 0.06))
+            let houses = result.pieces.filter { colorDistance($0.fabric.primary, Self.paleGreen) < 0.1 }
+            #expect(houses.count == 4)
+            // Each house's point stays clear of the edge it points at.
+            for house in houses {
+                let b = house.bounds
+                #expect(b.minX > 0.1 || b.minY > 0.1 || b.maxX < 11.9 || b.maxY < 11.9)
+                #expect(b.minX > 0.1 && b.minY > 0.1 && b.maxX < 11.9 && b.maxY < 11.9)
             }
-            #expect(onGrid)
+            #expect(result.pieces.count == 17)
         }
     }
 

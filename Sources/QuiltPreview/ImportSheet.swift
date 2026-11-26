@@ -83,17 +83,8 @@ struct ImportSheet: View {
                             ForEach(GridSplitting.allCases) { Text($0.displayName).tag($0) }
                         }
                         if options.gridSplitting != .off { gridRows }
-                        Toggle(isOn: $options.alignCorners) {
-                            VStack(alignment: .leading) {
-                                Text("Line up corners")
-                                if options.alignCorners {
-                                    Text(result?.cornerDivisions.map { "On a grid of \($0) × \($0)" } ?? "No even grid found")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .help("Move corners onto the even grid the pattern is drawn on, so pieces meet exactly")
+                        Toggle("Line up corners", isOn: $options.alignCorners)
+                        .help("Straighten corners that are nearly in line, so pieces meet exactly. Small gaps in the pattern are kept.")
                         LabeledContent("Detail") {
                             Slider(value: $detail, in: 0...1) {
                                 Text("Detail")
