@@ -1,0 +1,485 @@
+import CoreGraphics
+import Foundation
+
+public enum PictureKind: String, CaseIterable, Identifiable, Sendable {
+    /// A photo of a real quilt or a printed, colored pattern. Smooths out noise.
+    case photo
+    /// A crisp drawing, often with dark lines between pieces. Keeps thin lines intact.
+    case drawing
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .photo: "Photo of a quilt"
+        case .drawing: "Drawing with outlines"
+        }
+    }
+}
+
+public struct ExtractionOptions: Equatable, Sendable {
+    public var kind: PictureKind = .photo
+    /// How many distinct fabrics to look for.
+    public var colorCount: Int = 6
+    /// Regions smaller than this share of the picture merge into their neighbours.
+    public var minPieceFraction: Double = 0.0015
+    /// How far (in working pixels) an outline may stray to become a straight edge.
+    public var smoothing: Double = 1.5
+    /// Width of the finished quilt in inches.
+    public var quiltWidth: Double = 60
+    /// Treat thin regions (outlines between pieces) as seams, not pieces.
+    public var removeOutlines: Bool = true
+    /// Overrides the working resolution. Mostly for tests.
+    public var maxDimension: Int?
+
+    public init() {}
+
+    var workingDimension: Int { maxDimension ?? (kind == .photo ? 480 : 900) }
+    var reducesNoise: Bool { kind == .photo }
+    var outlineRadius: Int { kind == .photo ? 1 : 2 }
+}
+
+public struct ExtractionResult: Sendable {
+    public var pieces: [Piece]
+    /// Quilt size in inches; the picture maps onto (0, 0, width, height).
+    public var size: CGSize
+}
+
+/// Turns a picture of a quilt into editable pieces.
+///
+/// Steps: shrink the picture, group its colors (k-means in Lab space), find connected regions,
+/// fold specks and outlines into their neighbours, trace each region's edge, straighten it,
+/// then weld nearby corners so neighbouring pieces meet.
+public enum PieceExtractor {
+    public static func extract(from image: CGImage, options: ExtractionOptions = ExtractionOptions()) -> ExtractionResult {
+        var raster = Raster(image: image, maxDimension: options.workingDimension)
+        if options.reducesNoise { raster.boxBlur() }
+        let w = raster.width
+        let h = raster.height
+
+        let clusters = kMeans(raster.pixels.map(lab), k: max(1, options.colorCount))
+        var labels = clusters.labels
+        if options.reducesNoise {
+            labels = modeFilter(labels, width: w, height: h, classes: clusters.count)
+            labels = modeFilter(labels, width: w, height: h, classes: clusters.count)
+        }
+        let colors = meanColors(raster.pixels, labels: labels, classes: clusters.count)
+
+        var regions = labelRegions(labels, width: w, height: h)
+        let minArea = max(4, Int(options.minPieceFraction * Double(w * h)))
+        let core = options.removeOutlines
+            ? coreCounts(regions.ids, width: w, height: h, radius: options.outlineRadius, count: regions.count)
+            : nil
+        var keep = [Bool](repeating: true, count: regions.count)
+        for c in 0..<regions.count {
+            if regions.areas[c] < minArea {
+                keep[c] = false
+            } else if let core, Double(core[c]) < Double(regions.areas[c]) * 0.05 {
+                keep[c] = false
+            }
+        }
+        if !keep.contains(true), let largest = regions.areas.indices.max(by: { regions.areas[$0] < regions.areas[$1] }) {
+            keep[largest] = true
+        }
+        absorb(&regions.ids, keep: keep, width: w, height: h)
+
+        var starts = [Int](repeating: -1, count: regions.count)
+        for i in 0..<(w * h) {
+            let c = Int(regions.ids[i])
+            if starts[c] < 0 { starts[c] = i }
+        }
+
+        var polygons: [[CGPoint]] = []
+        var polygonLabels: [Int] = []
+        for c in 0..<regions.count where keep[c] && starts[c] >= 0 {
+            let s = starts[c]
+            let outline = traceOutline(regions.ids, width: w, height: h, id: Int32(c), startX: s % w, startY: s / w)
+            let simple = Geometry.simplifyClosed(outline, tolerance: options.smoothing)
+            if simple.count >= 3 {
+                polygons.append(simple)
+                polygonLabels.append(regions.labels[c])
+            }
+        }
+        weld(&polygons, tolerance: max(1.0, options.smoothing * 1.2))
+        // Welding can leave small jogs beside shared corners; straighten once more.
+        let minEdge = max(3, options.smoothing * 2.5)
+        polygons = polygons.map {
+            Geometry.simplifyClosed(Geometry.removeShortEdges($0, minLength: minEdge), tolerance: options.smoothing)
+        }
+
+        let unit = options.quiltWidth / Double(w)
+        var pieces: [Piece] = []
+        for (i, polygon) in polygons.enumerated() where polygon.count >= 3 {
+            let points = polygon.map {
+                CGPoint(x: (Double($0.x) * unit * 1000).rounded() / 1000, y: (Double($0.y) * unit * 1000).rounded() / 1000)
+            }
+            guard Geometry.area(points) > 0 else { continue }
+            pieces.append(Piece(points: points, fabric: .solid(colors[polygonLabels[i]])))
+        }
+        // Big pieces first, so pieces enclosed by others draw on top.
+        pieces.sort { $0.area > $1.area }
+        return ExtractionResult(pieces: pieces, size: CGSize(width: options.quiltWidth, height: Double(h) * unit))
+    }
+
+    // MARK: Pixels
+
+    struct Raster {
+        let width: Int
+        let height: Int
+        var pixels: [SIMD3<Float>]
+
+        init(image: CGImage, maxDimension: Int) {
+            let longest = max(image.width, image.height)
+            let scale = longest > maxDimension ? Double(maxDimension) / Double(longest) : 1
+            let w = max(1, Int((Double(image.width) * scale).rounded()))
+            let h = max(1, Int((Double(image.height) * scale).rounded()))
+            var bytes = [UInt8](repeating: 255, count: w * h * 4)
+            let space = CGColorSpace(name: CGColorSpace.sRGB)!
+            bytes.withUnsafeMutableBytes { buffer in
+                guard let ctx = CGContext(
+                    data: buffer.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                    space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) else { return }
+                ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+                ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+                ctx.interpolationQuality = .high
+                ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+            }
+            width = w
+            height = h
+            pixels = (0..<(w * h)).map { i in
+                SIMD3<Float>(Float(bytes[i * 4]), Float(bytes[i * 4 + 1]), Float(bytes[i * 4 + 2])) / 255
+            }
+        }
+
+        mutating func boxBlur() {
+            var out = pixels
+            for y in 0..<height {
+                for x in 0..<width {
+                    var sum = SIMD3<Float>(repeating: 0)
+                    var n: Float = 0
+                    for dy in -1...1 {
+                        let yy = y + dy
+                        guard yy >= 0, yy < height else { continue }
+                        for dx in -1...1 {
+                            let xx = x + dx
+                            guard xx >= 0, xx < width else { continue }
+                            sum += pixels[yy * width + xx]
+                            n += 1
+                        }
+                    }
+                    out[y * width + x] = sum / n
+                }
+            }
+            pixels = out
+        }
+    }
+
+    static func lab(_ c: SIMD3<Float>) -> SIMD3<Float> {
+        func linear(_ v: Float) -> Float { v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }
+        func f(_ t: Float) -> Float { t > 0.008856 ? cbrt(t) : 7.787 * t + 16 / 116 }
+        let r = linear(c.x), g = linear(c.y), b = linear(c.z)
+        let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883
+        return SIMD3(116 * f(y) - 16, 500 * (f(x) - f(y)), 200 * (f(y) - f(z)))
+    }
+
+    // MARK: Color groups
+
+    struct Clusters {
+        var labels: [Int]
+        var count: Int
+    }
+
+    static func kMeans(_ points: [SIMD3<Float>], k: Int, iterations: Int = 15) -> Clusters {
+        guard !points.isEmpty else { return Clusters(labels: [], count: 1) }
+        var rng = SplitMix64(seed: 0x5EED)
+        let sample: [SIMD3<Float>] = points.count <= 20_000
+            ? points
+            : (0..<20_000).map { _ in points[Int(rng.next() % UInt64(points.count))] }
+
+        // k-means++ seeding.
+        var centers = [sample[Int(rng.next() % UInt64(sample.count))]]
+        var nearest = sample.map { distanceSquared($0, centers[0]) }
+        while centers.count < k {
+            let total = nearest.reduce(0, +)
+            guard total > 1e-6 else { break }
+            var target = Float(Double(rng.next() % 1_000_000) / 1_000_000) * total
+            var pick = sample.count - 1
+            for i in nearest.indices {
+                target -= nearest[i]
+                if target <= 0 {
+                    pick = i
+                    break
+                }
+            }
+            centers.append(sample[pick])
+            for i in sample.indices {
+                nearest[i] = min(nearest[i], distanceSquared(sample[i], sample[pick]))
+            }
+        }
+
+        for _ in 0..<iterations {
+            var sums = [SIMD3<Float>](repeating: .zero, count: centers.count)
+            var counts = [Int](repeating: 0, count: centers.count)
+            for p in sample {
+                let j = closest(p, centers)
+                sums[j] += p
+                counts[j] += 1
+            }
+            for j in centers.indices where counts[j] > 0 {
+                centers[j] = sums[j] / Float(counts[j])
+            }
+        }
+        return Clusters(labels: points.map { closest($0, centers) }, count: centers.count)
+    }
+
+    static func modeFilter(_ labels: [Int], width w: Int, height h: Int, classes: Int) -> [Int] {
+        var out = labels
+        var counts = [Int](repeating: 0, count: classes)
+        for y in 0..<h {
+            for x in 0..<w {
+                for k in 0..<classes { counts[k] = 0 }
+                for dy in -1...1 {
+                    let yy = y + dy
+                    guard yy >= 0, yy < h else { continue }
+                    for dx in -1...1 {
+                        let xx = x + dx
+                        guard xx >= 0, xx < w else { continue }
+                        counts[labels[yy * w + xx]] += 1
+                    }
+                }
+                let current = labels[y * w + x]
+                var best = current
+                for k in 0..<classes where counts[k] > counts[best] { best = k }
+                out[y * w + x] = best
+            }
+        }
+        return out
+    }
+
+    static func meanColors(_ pixels: [SIMD3<Float>], labels: [Int], classes: Int) -> [RGBA] {
+        var sums = [SIMD3<Double>](repeating: .zero, count: classes)
+        var counts = [Int](repeating: 0, count: classes)
+        for i in labels.indices {
+            let p = pixels[i]
+            sums[labels[i]] += SIMD3<Double>(Double(p.x), Double(p.y), Double(p.z))
+            counts[labels[i]] += 1
+        }
+        return (0..<classes).map { j in
+            guard counts[j] > 0 else { return .white }
+            let m = sums[j] / Double(counts[j])
+            return RGBA((m.x * 255).rounded() / 255, (m.y * 255).rounded() / 255, (m.z * 255).rounded() / 255)
+        }
+    }
+
+    // MARK: Regions
+
+    struct Regions {
+        var ids: [Int32]
+        var areas: [Int]
+        var labels: [Int]
+        var count: Int { areas.count }
+    }
+
+    /// 4-connected regions of equal label.
+    static func labelRegions(_ labels: [Int], width w: Int, height h: Int) -> Regions {
+        var ids = [Int32](repeating: -1, count: w * h)
+        var areas: [Int] = []
+        var regionLabels: [Int] = []
+        var stack: [Int] = []
+        for start in 0..<(w * h) where ids[start] < 0 {
+            let id = Int32(areas.count)
+            let label = labels[start]
+            ids[start] = id
+            stack.append(start)
+            var area = 0
+            while let i = stack.popLast() {
+                area += 1
+                let x = i % w
+                let y = i / w
+                if x > 0, ids[i - 1] < 0, labels[i - 1] == label { ids[i - 1] = id; stack.append(i - 1) }
+                if x < w - 1, ids[i + 1] < 0, labels[i + 1] == label { ids[i + 1] = id; stack.append(i + 1) }
+                if y > 0, ids[i - w] < 0, labels[i - w] == label { ids[i - w] = id; stack.append(i - w) }
+                if y < h - 1, ids[i + w] < 0, labels[i + w] == label { ids[i + w] = id; stack.append(i + w) }
+            }
+            areas.append(area)
+            regionLabels.append(label)
+        }
+        return Regions(ids: ids, areas: areas, labels: regionLabels)
+    }
+
+    /// Per region, how many pixels have a full square of same-region pixels around them.
+    /// Outlines and thin lines have almost none.
+    static func coreCounts(_ ids: [Int32], width w: Int, height h: Int, radius r: Int, count: Int) -> [Int] {
+        var core = [Int](repeating: 0, count: count)
+        for y in 0..<h {
+            for x in 0..<w {
+                let id = ids[y * w + x]
+                var solid = true
+                scan: for dy in -r...r {
+                    let yy = y + dy
+                    guard yy >= 0, yy < h else { continue }
+                    for dx in -r...r {
+                        let xx = x + dx
+                        guard xx >= 0, xx < w else { continue }
+                        if ids[yy * w + xx] != id {
+                            solid = false
+                            break scan
+                        }
+                    }
+                }
+                if solid { core[Int(id)] += 1 }
+            }
+        }
+        return core
+    }
+
+    /// Grows kept regions into the pixels of dropped ones, evenly from every side.
+    static func absorb(_ ids: inout [Int32], keep: [Bool], width w: Int, height h: Int) {
+        let n = w * h
+        var open = [Bool](repeating: false, count: n)
+        for i in 0..<n where !keep[Int(ids[i])] { open[i] = true }
+        var queue: [Int] = []
+        for i in 0..<n where !open[i] {
+            let x = i % w
+            if (x > 0 && open[i - 1]) || (x < w - 1 && open[i + 1]) || (i >= w && open[i - w]) || (i + w < n && open[i + w]) {
+                queue.append(i)
+            }
+        }
+        var head = 0
+        while head < queue.count {
+            let i = queue[head]
+            head += 1
+            let id = ids[i]
+            let x = i % w
+            for j in [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i - w, i + w] where j >= 0 && j < n && open[j] {
+                open[j] = false
+                ids[j] = id
+                queue.append(j)
+            }
+        }
+    }
+
+    // MARK: Outlines
+
+    /// Walks the outer edge of a region along pixel corners, keeping the region on the right.
+    /// Returns only the corners where the edge turns.
+    static func traceOutline(_ ids: [Int32], width w: Int, height h: Int, id: Int32, startX: Int, startY: Int) -> [CGPoint] {
+        func inside(_ x: Int, _ y: Int) -> Bool {
+            x >= 0 && y >= 0 && x < w && y < h && ids[y * w + x] == id
+        }
+        let dx = [1, 0, -1, 0]
+        let dy = [0, 1, 0, -1]
+        var x = startX
+        var y = startY
+        var dir = 0
+        var points = [CGPoint(x: x, y: y)]
+        let limit = 4 * (w + 1) * (h + 1)
+        var steps = 0
+        repeat {
+            x += dx[dir]
+            y += dy[dir]
+            // Pixels ahead-left and ahead-right of the corner we just reached.
+            let (left, right): (Bool, Bool) = switch dir {
+            case 0: (inside(x, y - 1), inside(x, y))
+            case 1: (inside(x, y), inside(x - 1, y))
+            case 2: (inside(x - 1, y), inside(x - 1, y - 1))
+            default: (inside(x - 1, y - 1), inside(x, y - 1))
+            }
+            let next = !right ? (dir + 1) % 4 : left ? (dir + 3) % 4 : dir
+            if next != dir { points.append(CGPoint(x: x, y: y)) }
+            dir = next
+            steps += 1
+        } while !(x == startX && y == startY && dir == 0) && steps < limit
+        if points.count > 1, points.last == points.first { points.removeLast() }
+        return points
+    }
+
+    /// Merges corners from different pieces that sit within `tolerance` of each other.
+    static func weld(_ polygons: inout [[CGPoint]], tolerance: Double) {
+        struct Cell: Hashable {
+            let x: Int
+            let y: Int
+        }
+        var anchors: [CGPoint] = []
+        var sums: [SIMD2<Double>] = []
+        var counts: [Int] = []
+        var grid: [Cell: [Int]] = [:]
+        var assignment: [[Int]] = []
+        for polygon in polygons {
+            var indices: [Int] = []
+            for p in polygon {
+                let cx = Int(floor(Double(p.x) / tolerance))
+                let cy = Int(floor(Double(p.y) / tolerance))
+                var found = -1
+                var best = tolerance
+                for ox in -1...1 {
+                    for oy in -1...1 {
+                        for a in grid[Cell(x: cx + ox, y: cy + oy)] ?? [] {
+                            let d = Geometry.distance(anchors[a], p)
+                            if d <= best {
+                                best = d
+                                found = a
+                            }
+                        }
+                    }
+                }
+                if found < 0 {
+                    found = anchors.count
+                    anchors.append(p)
+                    sums.append(.zero)
+                    counts.append(0)
+                    grid[Cell(x: cx, y: cy), default: []].append(found)
+                }
+                sums[found] += SIMD2(Double(p.x), Double(p.y))
+                counts[found] += 1
+                indices.append(found)
+            }
+            assignment.append(indices)
+        }
+        let positions = sums.indices.map { CGPoint(x: sums[$0].x / Double(counts[$0]), y: sums[$0].y / Double(counts[$0])) }
+        for k in polygons.indices {
+            var out: [Int] = []
+            for a in assignment[k] where out.last != a { out.append(a) }
+            while out.count > 1, out.first == out.last { out.removeLast() }
+            polygons[k] = out.map { positions[$0] }
+        }
+    }
+
+    // MARK: Helpers
+
+    private static func distanceSquared(_ a: SIMD3<Float>, _ b: SIMD3<Float>) -> Float {
+        let d = a - b
+        return (d * d).sum()
+    }
+
+    private static func closest(_ p: SIMD3<Float>, _ centers: [SIMD3<Float>]) -> Int {
+        var best = 0
+        var bestD = Float.infinity
+        for j in centers.indices {
+            let d = distanceSquared(p, centers[j])
+            if d < bestD {
+                bestD = d
+                best = j
+            }
+        }
+        return best
+    }
+}
+
+/// Small, seedable random source so extraction gives the same result every time.
+struct SplitMix64 {
+    private var state: UInt64
+
+    init(seed: UInt64) { state = seed }
+
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+}

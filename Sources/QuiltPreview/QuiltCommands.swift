@@ -1,0 +1,61 @@
+import SwiftUI
+
+struct QuiltCommands: Commands {
+    @FocusedObject private var controller: EditorController?
+
+    private var noSelection: Bool { !(controller?.hasSelection ?? false) }
+
+    var body: some Commands {
+        CommandGroup(after: .importExport) {
+            Button("Import Quilt Photo…") { controller?.choosePhoto() }
+                .keyboardShortcut("i", modifiers: [.command, .shift])
+                .disabled(controller == nil)
+            Button("Export Picture…") { controller?.exportPicture() }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(controller == nil)
+        }
+
+        CommandGroup(after: .pasteboard) {
+            Divider()
+            Button("Duplicate") { controller?.duplicateSelection() }
+                .keyboardShortcut("d")
+                .disabled(noSelection)
+        }
+
+        CommandMenu("Piece") {
+            Button("Rotate Right") { controller?.rotateSelection(by: 90) }
+                .keyboardShortcut("r")
+                .disabled(noSelection)
+            Button("Rotate Left") { controller?.rotateSelection(by: -90) }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(noSelection)
+            Button("Flip Left to Right") { controller?.flipSelection(horizontally: true) }
+                .disabled(noSelection)
+            Button("Flip Top to Bottom") { controller?.flipSelection(horizontally: false) }
+                .disabled(noSelection)
+            Divider()
+            Button("Repeat in a Grid…") { controller?.showingRepeat = true }
+                .disabled(noSelection)
+            Divider()
+            Button("Bring to Front") { controller?.bringSelectionToFront() }
+                .keyboardShortcut("]", modifiers: [.command, .shift])
+                .disabled(noSelection)
+            Button("Send to Back") { controller?.sendSelectionToBack() }
+                .keyboardShortcut("[", modifiers: [.command, .shift])
+                .disabled(noSelection)
+            Divider()
+            Button("Fit Quilt to Pieces") { controller?.fitQuiltToPieces() }
+                .disabled(controller == nil)
+        }
+
+        CommandGroup(after: .toolbar) {
+            Button("Zoom In") { controller?.canvasCommands.send(.zoomIn) }
+                .keyboardShortcut("=")
+            Button("Zoom Out") { controller?.canvasCommands.send(.zoomOut) }
+                .keyboardShortcut("-")
+            Button("Zoom to Fit") { controller?.canvasCommands.send(.fit) }
+                .keyboardShortcut("0")
+            Divider()
+        }
+    }
+}

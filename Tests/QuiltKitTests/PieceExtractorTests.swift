@@ -1,0 +1,134 @@
+import CoreGraphics
+import Testing
+@testable import QuiltKit
+
+@Suite("PieceExtractor")
+struct PieceExtractorTests {
+    static let red = RGBA(0.8, 0.1, 0.1)
+    static let green = RGBA(0.1, 0.6, 0.2)
+    static let blue = RGBA(0.1, 0.2, 0.8)
+    static let yellow = RGBA(0.95, 0.85, 0.2)
+    static let cream = RGBA(0.96, 0.92, 0.85)
+    static let navy = RGBA(0.12, 0.23, 0.37)
+
+    static let quadrants = makeImage(width: 100, height: 100) { ctx in
+        fill(ctx, red, CGRect(x: 0, y: 0, width: 50, height: 50))
+        fill(ctx, green, CGRect(x: 50, y: 0, width: 50, height: 50))
+        fill(ctx, blue, CGRect(x: 0, y: 50, width: 50, height: 50))
+        fill(ctx, yellow, CGRect(x: 50, y: 50, width: 50, height: 50))
+    }
+
+    static func options(_ kind: PictureKind, colors: Int, width: Double = 100) -> ExtractionOptions {
+        var o = ExtractionOptions()
+        o.kind = kind
+        o.colorCount = colors
+        o.quiltWidth = width
+        return o
+    }
+
+    @Suite("with a crisp drawing of four squares")
+    struct CrispQuadrants {
+        let result = PieceExtractor.extract(from: quadrants, options: options(.drawing, colors: 4))
+
+        @Test("finds one piece per square") func count() {
+            #expect(result.pieces.count == 4)
+        }
+
+        @Test("gives each piece four corners") func corners() {
+            #expect(result.pieces.allSatisfy { $0.points.count == 4 })
+        }
+
+        @Test("gives each piece a quarter of the area") func areas() {
+            #expect(result.pieces.allSatisfy { abs($0.area - 2500) < 1 })
+        }
+
+        @Test("colors each piece like the picture") func colors() {
+            let topLeft = result.pieces.first { $0.contains(CGPoint(x: 25, y: 25)) }
+            #expect(topLeft.map { colorDistance($0.fabric.primary, red) < 0.05 } == true)
+            let bottomRight = result.pieces.first { $0.contains(CGPoint(x: 75, y: 75)) }
+            #expect(bottomRight.map { colorDistance($0.fabric.primary, yellow) < 0.05 } == true)
+        }
+    }
+
+    @Suite("with a photo of four squares")
+    struct PhotoQuadrants {
+        let result = PieceExtractor.extract(from: quadrants, options: options(.photo, colors: 4))
+
+        @Test("still finds four pieces despite smoothing") func count() {
+            #expect(result.pieces.count == 4)
+        }
+
+        @Test("keeps each piece close to a quarter of the area") func areas() {
+            #expect(result.pieces.allSatisfy { abs($0.area - 2500) < 150 })
+        }
+    }
+
+    @Suite("with an outlined drawing")
+    struct Outlined {
+        static let image = makeImage(width: 120, height: 120) { ctx in
+            fill(ctx, .white, CGRect(x: 0, y: 0, width: 120, height: 120))
+            for v in [39, 79] {
+                fill(ctx, .black, CGRect(x: v, y: 0, width: 2, height: 120))
+                fill(ctx, .black, CGRect(x: 0, y: v, width: 120, height: 2))
+            }
+        }
+
+        @Test("finds the nine cells between the lines") func cells() {
+            let result = PieceExtractor.extract(from: Self.image, options: options(.drawing, colors: 2))
+            #expect(result.pieces.count == 9)
+        }
+
+        @Test("does not keep the outlines as a piece") func noOutlinePiece() {
+            let result = PieceExtractor.extract(from: Self.image, options: options(.drawing, colors: 2))
+            #expect(result.pieces.allSatisfy { $0.fabric.primary.luminance > 0.9 })
+        }
+
+        @Test("keeps the outlines when asked") func keepsOutlines() {
+            var o = options(.drawing, colors: 2)
+            o.removeOutlines = false
+            let result = PieceExtractor.extract(from: Self.image, options: o)
+            #expect(result.pieces.contains { $0.fabric.primary.luminance < 0.1 })
+        }
+    }
+
+    @Suite("with a half-square triangle")
+    struct Triangle {
+        static let image = makeImage(width: 100, height: 100) { ctx in
+            fill(ctx, cream, CGRect(x: 0, y: 0, width: 100, height: 100))
+            ctx.setFillColor(navy.cgColor)
+            ctx.addLines(between: [CGPoint(x: 0, y: 0), CGPoint(x: 100, y: 100), CGPoint(x: 0, y: 100)])
+            ctx.fillPath()
+        }
+
+        @Test("finds two three-cornered pieces") func triangles() {
+            let result = PieceExtractor.extract(from: Self.image, options: options(.drawing, colors: 2))
+            #expect(result.pieces.count == 2)
+            #expect(result.pieces.allSatisfy { $0.points.count == 3 })
+        }
+    }
+
+    @Suite("with specks of noise")
+    struct Noise {
+        static let image = makeImage(width: 100, height: 100) { ctx in
+            fill(ctx, cream, CGRect(x: 0, y: 0, width: 100, height: 100))
+            for i in 0..<8 {
+                fill(ctx, navy, CGRect(x: 10 + i * 10, y: 15 + (i * 37) % 70, width: 2, height: 2))
+            }
+        }
+
+        @Test("folds the specks into one piece") func onePiece() {
+            let result = PieceExtractor.extract(from: Self.image, options: options(.photo, colors: 2))
+            #expect(result.pieces.count == 1)
+        }
+    }
+
+    @Suite("sizing")
+    struct Sizing {
+        @Test("scales the result to the quilt width, keeping the shape") func size() {
+            let wide = makeImage(width: 200, height: 100) { fill($0, cream, CGRect(x: 0, y: 0, width: 200, height: 100)) }
+            let result = PieceExtractor.extract(from: wide, options: options(.drawing, colors: 1, width: 60))
+            #expect(result.size == CGSize(width: 60, height: 30))
+            #expect(result.pieces.first?.bounds == CGRect(x: 0, y: 0, width: 60, height: 30))
+        }
+    }
+}
