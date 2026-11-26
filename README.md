@@ -43,3 +43,7 @@ swift test
 
 - `Sources/QuiltKit` – model, geometry, photo-to-pieces extraction, drawing. No UI code.
 - `Sources/QuiltPreview` – the SwiftUI/AppKit app.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
