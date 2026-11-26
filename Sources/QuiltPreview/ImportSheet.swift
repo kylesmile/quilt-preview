@@ -1,10 +1,13 @@
 import QuiltKit
 import SwiftUI
 
-/// Shows the pieces found in a pattern screenshot and lets the user crop and tune the search
-/// before accepting.
+/// Shows the pieces found in a pattern screenshot and lets the user crop it to one block and
+/// tune the search before accepting.
 struct ImportSheet: View {
     let item: ImportItem
+    let blockSize: Double
+    /// The block being traced into, or `nil` for a new block.
+    let blockName: String?
     let onFinish: (ExtractionResult, Data, Bool) -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -29,8 +32,10 @@ struct ImportSheet: View {
 
     private let renderer = QuiltRenderer()
 
-    init(item: ImportItem, onFinish: @escaping (ExtractionResult, Data, Bool) -> Void) {
+    init(item: ImportItem, blockSize: Double, blockName: String?, onFinish: @escaping (ExtractionResult, Data, Bool) -> Void) {
         self.item = item
+        self.blockSize = blockSize
+        self.blockName = blockName
         self.onFinish = onFinish
         _crop = State(initialValue: PieceExtractor.contentBounds(of: item.image))
     }
@@ -50,7 +55,7 @@ struct ImportSheet: View {
                     preview(in: geo.size)
                         .gesture(cropGesture(in: geo.size))
                 }
-                Text("Drag across the picture to crop it to just the quilt.")
+                Text("Drag across the picture to crop it to one block.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -100,18 +105,8 @@ struct ImportSheet: View {
                         }
                     }
                     Section("Size") {
-                        LabeledContent("Quilt width") {
-                            HStack(spacing: 4) {
-                                TextField("Width", value: $options.quiltWidth, format: .number.precision(.fractionLength(0...2)))
-                                    .labelsHidden()
-                                    .multilineTextAlignment(.trailing)
-                                    .frame(maxWidth: 70)
-                                Text("in").foregroundStyle(.secondary)
-                            }
-                        }
-                        if let result {
-                            LabeledContent("Quilt height", value: String(format: "%.1f in", result.size.height))
-                        }
+                        Text("The cropped picture is fitted to your \(String(format: "%g", blockSize)) inch block.")
+                            .foregroundStyle(.secondary)
                     }
                     Section {
                         HStack {
@@ -129,11 +124,17 @@ struct ImportSheet: View {
                     Button("Cancel", role: .cancel) { dismiss() }
                         .keyboardShortcut(.cancelAction)
                     Spacer()
-                    Button("Add to Quilt") { finish(replace: false) }
-                        .disabled(result == nil)
-                    Button("Replace Quilt") { finish(replace: true) }
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(result == nil)
+                    if let blockName {
+                        Button("Add to \(blockName)") { finish(replace: false) }
+                            .disabled(result == nil)
+                        Button("Replace \(blockName)") { finish(replace: true) }
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(result == nil)
+                    } else {
+                        Button("Make New Block") { finish(replace: true) }
+                            .keyboardShortcut(.defaultAction)
+                            .disabled(result == nil)
+                    }
                 }
                 .padding(16)
             }
@@ -289,7 +290,9 @@ struct ImportSheet: View {
         try? await Task.sleep(for: .milliseconds(200))
         guard !Task.isCancelled else { return }
         let image = croppedImage
-        let opts = options
+        var opts = options
+        // Fit the longer side of the crop to the block.
+        opts.quiltWidth = blockSize * Double(crop.width) / Double(max(crop.width, crop.height, 1))
         let found = await Task.detached(priority: .userInitiated) {
             PieceExtractor.extract(from: image, options: opts)
         }.value

@@ -12,15 +12,18 @@ struct EditorView: View {
         _controller = StateObject(wrappedValue: EditorController(document: document))
     }
 
+    private var isLayout: Bool { controller.mode == .layout }
+
     var body: some View {
         NavigationSplitView {
             LibrarySidebar(controller: controller)
-                .navigationSplitViewColumnWidth(min: 210, ideal: 240, max: 340)
+                .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 340)
         } detail: {
-            ZStack {
-                QuiltCanvas(controller: controller)
-                if controller.pattern.pieces.isEmpty {
-                    EmptyStateView(controller: controller)
+            Group {
+                if isLayout {
+                    LayoutCanvas(controller: controller)
+                } else {
+                    BlockCanvas(controller: controller)
                 }
             }
             .dropDestination(for: URL.self) { urls, _ in
@@ -30,13 +33,18 @@ struct EditorView: View {
             }
             .inspector(isPresented: $showInspector) {
                 InspectorView(controller: controller)
-                    .inspectorColumnWidth(min: 270, ideal: 300, max: 420)
+                    .inspectorColumnWidth(min: 280, ideal: 310, max: 420)
             }
         }
+        .navigationSubtitle(isLayout ? "Quilt Layout" : (controller.currentBlock?.name ?? ""))
         .toolbar { toolbar }
         .sheet(item: $controller.importItem) { item in
-            ImportSheet(item: item) { result, data, replace in
-                controller.applyImport(result, referenceData: data, replace: replace)
+            ImportSheet(
+                item: item,
+                blockSize: controller.pattern.blockSize,
+                blockName: item.blockID.flatMap { controller.pattern.block($0)?.name }
+            ) { result, data, replace in
+                controller.applyImport(result, referenceData: data, into: item.blockID, replace: replace)
             }
         }
         .sheet(isPresented: $controller.showingRepeat) {
@@ -50,12 +58,15 @@ struct EditorView: View {
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
         ToolbarItem(placement: .principal) {
-            Picker("Tool", selection: $controller.tool) {
-                Label("Select", systemImage: "cursorarrow").tag(Tool.select)
-                Label("Draw Shape", systemImage: "pencil.and.outline").tag(Tool.draw)
+            if !isLayout {
+                Picker("Tool", selection: $controller.tool) {
+                    Label("Select", systemImage: "cursorarrow").tag(Tool.select)
+                    Label("Draw Shape", systemImage: "pencil.and.outline").tag(Tool.draw)
+                    Label("Cut", systemImage: "scissors").tag(Tool.cut)
+                }
+                .pickerStyle(.segmented)
+                .help("Select and move pieces (V), click corner by corner to draw a new shape (P), or drag a line to cut pieces along it (K)")
             }
-            .pickerStyle(.segmented)
-            .help("Select and move pieces (V), or click corner by corner to draw a new shape (P)")
         }
         ToolbarItemGroup(placement: .primaryAction) {
             Menu {
@@ -66,14 +77,20 @@ struct EditorView: View {
             } primaryAction: {
                 controller.choosePattern()
             }
-            .help("Turn a screenshot of a quilt pattern into pieces")
-            Toggle(isOn: $controller.showGrid) { Label("Grid", systemImage: "squareshape.split.3x3") }
-                .help("Show the grid")
-            Toggle(isOn: $controller.snapToGrid) { Label("Snap", systemImage: "scope") }
-                .help("Snap to the grid while dragging. Hold ⌘ to drag freely.")
-            if controller.pattern.referenceImageID != nil {
-                Toggle(isOn: $controller.showReference) { Label("Photo", systemImage: "photo") }
-                    .help("Lay the original picture over the quilt")
+            .help(isLayout
+                ? "Make a new block from a screenshot of a quilt pattern"
+                : "Trace this block from a screenshot of a quilt pattern")
+            if !isLayout {
+                Toggle(isOn: $controller.showGrid) { Label("Grid", systemImage: "squareshape.split.3x3") }
+                    .help("Show the grid")
+                Toggle(isOn: $controller.snapToGrid) { Label("Snap", systemImage: "scope") }
+                    .help("Snap to the grid while dragging. Hold ⌘ to drag freely.")
+                Toggle(isOn: $controller.showNeighbors) { Label("Neighbors", systemImage: "square.grid.3x3.middle.filled") }
+                    .help("Show faint copies of the block around it")
+                if controller.currentBlock?.referenceImageID != nil {
+                    Toggle(isOn: $controller.showReference) { Label("Picture", systemImage: "photo") }
+                        .help("Lay the traced picture over the block")
+                }
             }
             Button { controller.canvasCommands.send(.fit) } label: {
                 Label("Zoom to Fit", systemImage: "arrow.up.left.and.arrow.down.right")
@@ -82,7 +99,7 @@ struct EditorView: View {
             Button { controller.exportPicture() } label: {
                 Label("Export Picture", systemImage: "square.and.arrow.up")
             }
-            .help("Save a picture of the quilt")
+            .help("Save a picture of the whole quilt")
             Button { showInspector.toggle() } label: {
                 Label("Inspector", systemImage: "sidebar.right")
             }
@@ -91,38 +108,11 @@ struct EditorView: View {
     }
 }
 
-struct EmptyStateView: View {
-    @ObservedObject var controller: EditorController
-
-    var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "square.grid.3x3.fill")
-                .font(.system(size: 40))
-                .foregroundStyle(.secondary)
-            Text("Start your quilt")
-                .font(.title2.bold())
-            Text("Paste a screenshot of a quilt pattern (take one with ⌃⇧⌘4), or add shapes and blocks from the sidebar.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: 300)
-            HStack {
-                Button("Paste Screenshot") { controller.importFromClipboard() }
-                    .buttonStyle(.borderedProminent)
-                Button("Choose a Picture…") { controller.choosePattern() }
-                Button("Add a Nine Patch") { controller.addBlock(.ninePatch) }
-            }
-        }
-        .padding(28)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
-        .shadow(radius: 8, y: 2)
-    }
-}
-
 struct RepeatSheet: View {
     @ObservedObject var controller: EditorController
     @Environment(\.dismiss) private var dismiss
-    @State private var rows = 3
-    @State private var columns = 3
+    @State private var rows = 2
+    @State private var columns = 2
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {

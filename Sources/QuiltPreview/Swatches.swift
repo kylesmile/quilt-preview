@@ -60,3 +60,27 @@ struct BlockPreview: View {
         .clipShape(RoundedRectangle(cornerRadius: 3))
     }
 }
+
+/// A small picture of a block, for the sidebar and menus.
+struct BlockThumbnail: View {
+    let block: Block
+    let pattern: QuiltPattern
+
+    var body: some View {
+        Canvas { context, size in
+            context.withCGContext { cg in
+                let unit = min(size.width, size.height) / pattern.blockSize
+                cg.scaleBy(x: unit, y: unit)
+                cg.setFillColor(pattern.background.cgColor)
+                cg.fill(pattern.blockRect)
+                cg.clip(to: pattern.blockRect)
+                for piece in block.pieces {
+                    SwatchRenderer.shared.draw(piece, images: pattern.images, in: cg)
+                }
+                SwatchRenderer.shared.strokeSeams(of: block.pieces, color: RGBA(0, 0, 0, 0.3), width: 0.5 / unit, in: cg)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 3))
+        .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(.separator))
+    }
+}

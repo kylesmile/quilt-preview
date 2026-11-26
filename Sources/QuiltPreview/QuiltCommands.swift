@@ -37,6 +37,13 @@ struct QuiltCommands: Commands {
             Button("Flip Top to Bottom") { controller?.flipSelection(horizontally: false) }
                 .disabled(noSelection)
             Divider()
+            Button("Cut Out Shape") { controller?.cutOutSelection() }
+                .keyboardShortcut("x", modifiers: [.command, .option])
+                .disabled(noSelection)
+            Button("Join Pieces") { controller?.joinSelection() }
+                .keyboardShortcut("j")
+                .disabled((controller?.selection.count ?? 0) < 2)
+            Divider()
             Button("Repeat in a Grid…") { controller?.showingRepeat = true }
                 .disabled(noSelection)
             Divider()
@@ -46,9 +53,22 @@ struct QuiltCommands: Commands {
             Button("Send to Back") { controller?.sendSelectionToBack() }
                 .keyboardShortcut("[", modifiers: [.command, .shift])
                 .disabled(noSelection)
-            Divider()
-            Button("Fit Quilt to Pieces") { controller?.fitQuiltToPieces() }
+        }
+
+        CommandMenu("Quilt") {
+            Button("Quilt Layout") { controller?.mode = .layout }
+                .keyboardShortcut("l")
                 .disabled(controller == nil)
+            Button("New Block") { controller?.newBlock() }
+                .keyboardShortcut("n", modifiers: [.command, .option])
+                .disabled(controller == nil)
+            Button("Duplicate Block") { if let id = controller?.currentBlockID { controller?.duplicateBlock(id) } }
+                .disabled(controller?.currentBlockID == nil)
+            Button("Fill Quilt With This Block") { if let id = controller?.currentBlockID { controller?.fillQuilt(with: id) } }
+                .disabled(controller?.currentBlockID == nil)
+            Divider()
+            Button("Delete Block") { if let id = controller?.currentBlockID { controller?.deleteBlock(id) } }
+                .disabled(controller?.currentBlockID == nil || (controller?.pattern.blocks.count ?? 0) < 2)
         }
 
         CommandGroup(after: .toolbar) {
