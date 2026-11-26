@@ -165,7 +165,11 @@ public enum PieceExtractor {
         for c in 0..<regions.count where keep[c] && starts[c] >= 0 {
             let s = starts[c]
             let outline = traceOutline(regions.ids, width: w, height: h, id: Int32(c), startX: s % w, startY: s / w)
-            let simple = Geometry.fittedCorners(outline, tolerance: smoothing)
+            // In an enlarged picture each pixel step is a big zigzag, so corners come from best-fit
+            // edge lines; otherwise the traced points themselves are accurate enough.
+            let simple = raster.scale > 1
+                ? Geometry.fittedCorners(outline, tolerance: smoothing)
+                : Geometry.simplifyClosed(outline, tolerance: smoothing)
             if simple.count >= 3 {
                 polygons.append(simple)
                 polygonLabels.append(regions.labels[c])
@@ -191,7 +195,8 @@ public enum PieceExtractor {
         var linedUp = false
         // Corners within a couple of picture pixels of each other line up; small deliberate
         // gaps (a white border around a shape) are bigger than that and survive.
-        let pixel = options.quiltWidth / (Double(w) / raster.scale)
+        // One picture pixel, or one traced pixel when the picture was shrunk to trace.
+        let pixel = options.quiltWidth / Double(w) * max(1, raster.scale)
         if options.alignCorners, let aligned = alignCorners(pieces, size: size, tolerance: 2 * pixel) {
             pieces = mendJoins(aligned, tolerance: 2.75 * pixel)
             linedUp = true
@@ -247,9 +252,8 @@ public enum PieceExtractor {
         return aligned
     }
 
-    /// Makes neighbouring pieces meet exactly: corners move onto a nearby corner of another piece
-    /// (one more pieces share, when there's a choice), and a corner of one piece lying on another's
-    /// edge is added to that edge.
+    /// Makes neighbouring pieces meet exactly: corners move onto a nearby corner of another piece,
+    /// one more pieces share when there's a choice.
     static func mendJoins(_ pieces: [Piece], tolerance: Double) -> [Piece] {
         var result = pieces
         func key(_ p: CGPoint) -> CGPoint { Geometry.tidy(p) }
@@ -269,29 +273,6 @@ public enum PieceExtractor {
                 // Only move toward a corner at least as widely shared as this one.
                 return best.value >= (shared[key(p)] ?? 1) ? best.key : p
             }
-        }
-        // Corners onto edges.
-        let corners = Set(result.flatMap { $0.points.map(key) })
-        for i in result.indices {
-            let pts = result[i].points
-            var out: [CGPoint] = []
-            for k in pts.indices {
-                let a = pts[k]
-                let b = pts[(k + 1) % pts.count]
-                out.append(a)
-                let between = corners
-                    .filter { $0 != key(a) && $0 != key(b) }
-                    .compactMap { c -> (Double, CGPoint)? in
-                        let hit = Geometry.distance(from: c, toSegment: a, b)
-                        return hit.distance <= tolerance && hit.t > 0.02 && hit.t < 0.98 ? (hit.t, c) : nil
-                    }
-                    .sorted { $0.0 < $1.0 }
-                out.append(contentsOf: between.map(\.1))
-            }
-            var cleaned: [CGPoint] = []
-            for p in out where cleaned.last.map({ Geometry.distance($0, p) > 1e-6 }) ?? true { cleaned.append(p) }
-            while cleaned.count > 1, let f = cleaned.first, let l = cleaned.last, Geometry.distance(f, l) <= 1e-6 { cleaned.removeLast() }
-            result[i].points = Geometry.simplifyClosed(cleaned, tolerance: 1e-6)
         }
         return result.filter { $0.points.count >= 3 && Geometry.area($0.points) > 1e-6 }
     }
