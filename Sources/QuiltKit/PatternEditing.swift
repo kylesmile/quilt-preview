@@ -1,16 +1,16 @@
 import CoreGraphics
 import Foundation
 
-/// A fabric used in a pattern, and the pieces cut from it.
+/// A fabric used in a design, and the pieces cut from it.
 public struct PaletteEntry: Identifiable, Hashable, Sendable {
     public var fabric: Fabric
     public var pieceIDs: [UUID]
     public var id: Fabric { fabric }
 }
 
-public extension QuiltPattern {
-    // MARK: Lookup
+// MARK: - Editing pieces in a block
 
+public extension Block {
     func index(of id: UUID) -> Int? { pieces.firstIndex { $0.id == id } }
 
     func pieces(in ids: Set<UUID>) -> [Piece] { pieces.filter { ids.contains($0.id) } }
@@ -30,7 +30,9 @@ public extension QuiltPattern {
         Set(pieces.filter { rect.contains($0.centroid) }.map(\.id))
     }
 
-    var palette: [PaletteEntry] {
+    var palette: [PaletteEntry] { Self.palette(of: pieces) }
+
+    static func palette(of pieces: [Piece]) -> [PaletteEntry] {
         var order: [Fabric] = []
         var groups: [Fabric: [UUID]] = [:]
         for piece in pieces {
@@ -39,8 +41,6 @@ public extension QuiltPattern {
         }
         return order.map { PaletteEntry(fabric: $0, pieceIDs: groups[$0] ?? []) }
     }
-
-    // MARK: Moving and reshaping
 
     mutating func apply(_ transform: CGAffineTransform, to ids: Set<UUID>) {
         for i in pieces.indices where ids.contains(pieces[i].id) {
@@ -103,8 +103,6 @@ public extension QuiltPattern {
         return true
     }
 
-    // MARK: Adding and removing
-
     @discardableResult
     mutating func add(_ newPieces: [Piece]) -> Set<UUID> {
         pieces.append(contentsOf: newPieces)
@@ -157,30 +155,175 @@ public extension QuiltPattern {
         }
     }
 
-    // MARK: Whole quilt
-
-    /// Shrinks or grows the quilt to hug its pieces, moving everything to start at 0,0.
-    mutating func fitToPieces() {
-        let all = Set(pieces.map(\.id))
-        guard let b = bounds(of: all), b.width > 0, b.height > 0 else { return }
-        translate(all, by: CGVector(dx: -b.minX, dy: -b.minY))
-        if let r = referenceRect { referenceRect = r.offsetBy(dx: -b.minX, dy: -b.minY) }
-        width = Double(b.width)
-        height = Double(b.height)
+    /// Replaces one piece with several, keeping its place in the stacking order.
+    /// Returns the new IDs.
+    @discardableResult
+    mutating func replace(_ id: UUID, with outlines: [[CGPoint]]) -> Set<UUID> {
+        guard let i = index(of: id) else { return [] }
+        let fabric = pieces[i].fabric
+        let replacements = outlines.map { Piece(points: $0, fabric: fabric) }
+        pieces.replaceSubrange(i...i, with: replacements)
+        return Set(replacements.map(\.id))
     }
 
-    /// A copy without images that nothing points at.
-    func prunedImages() -> QuiltPattern {
-        var used = Set(pieces.compactMap(\.fabric.imageID))
-        if let ref = referenceImageID { used.insert(ref) }
-        var copy = self
-        copy.images = images.filter { used.contains($0.key) }
-        return copy
+    /// Scales every piece, for when the block size changes.
+    mutating func scaleAll(by factor: Double) {
+        apply(CGAffineTransform(scaleX: factor, y: factor), to: Set(pieces.map(\.id)))
+        referenceRect = referenceRect.map {
+            CGRect(x: $0.minX * factor, y: $0.minY * factor, width: $0.width * factor, height: $0.height * factor)
+        }
     }
 
     private static func about(_ center: CGPoint, _ t: CGAffineTransform) -> CGAffineTransform {
         CGAffineTransform(translationX: -center.x, y: -center.y)
             .concatenating(t)
             .concatenating(CGAffineTransform(translationX: center.x, y: center.y))
+    }
+}
+
+// MARK: - Editing the whole quilt
+
+public extension QuiltPattern {
+    /// Applies a change to one block.
+    mutating func updateBlock(_ id: UUID, _ change: (inout Block) -> Void) {
+        guard let i = blockIndex(id) else { return }
+        change(&blocks[i])
+    }
+
+    /// A name like "Block 3" that no block uses yet.
+    func unusedBlockName(_ base: String = "Block") -> String {
+        let names = Set(blocks.map(\.name))
+        var n = blocks.count + 1
+        while names.contains("\(base) \(n)") { n += 1 }
+        return base == "Block" || names.contains(base) ? "\(base) \(n)" : base
+    }
+
+    @discardableResult
+    mutating func addBlock(named name: String? = nil, pieces: [Piece] = []) -> UUID {
+        let block = Block(name: name ?? unusedBlockName(), pieces: pieces)
+        blocks.append(block)
+        return block.id
+    }
+
+    /// Copies a block, pieces and all, under a new name. Returns the copy's ID.
+    @discardableResult
+    mutating func duplicateBlock(_ id: UUID) -> UUID? {
+        guard let i = blockIndex(id) else { return nil }
+        var copy = blocks[i]
+        copy.id = UUID()
+        copy.name = unusedBlockName(blocks[i].name + " Copy")
+        copy.pieces = copy.pieces.map { Piece(points: $0.points, fabric: $0.fabric) }
+        blocks.insert(copy, at: i + 1)
+        return copy.id
+    }
+
+    /// Deletes a block and empties the squares that used it. The last block can't be removed.
+    @discardableResult
+    mutating func removeBlock(_ id: UUID) -> Bool {
+        guard blocks.count > 1, let i = blockIndex(id) else { return false }
+        blocks.remove(at: i)
+        layout.cells = layout.cells.map { $0?.blockID == id ? nil : $0 }
+        return true
+    }
+
+    /// How many layout squares show a block.
+    func uses(of id: UUID) -> Int { layout.cells.filter { $0?.blockID == id }.count }
+
+    /// Changes the block size, scaling every block's pieces to match.
+    mutating func setBlockSize(_ size: Double) {
+        guard size > 0, blockSize > 0, size != blockSize else { return }
+        let factor = size / blockSize
+        for i in blocks.indices { blocks[i].scaleAll(by: factor) }
+        blockSize = size
+    }
+
+    // MARK: Layout
+
+    mutating func place(_ blockID: UUID?, in cells: Set<Int>) {
+        for i in cells where layout.cells.indices.contains(i) {
+            if let blockID {
+                let old = layout.cells[i]
+                layout.cells[i] = BlockPlacement(blockID: blockID, quarterTurns: old?.quarterTurns ?? 0, flipped: old?.flipped ?? false)
+            } else {
+                layout.cells[i] = nil
+            }
+        }
+    }
+
+    mutating func turn(_ cells: Set<Int>, quarterTurns: Int) {
+        for i in cells where layout.cells.indices.contains(i) {
+            guard let p = layout.cells[i] else { continue }
+            layout.cells[i] = BlockPlacement(blockID: p.blockID, quarterTurns: p.quarterTurns + quarterTurns, flipped: p.flipped)
+        }
+    }
+
+    mutating func flip(_ cells: Set<Int>) {
+        for i in cells where layout.cells.indices.contains(i) {
+            guard let p = layout.cells[i] else { continue }
+            // Flipping a turned block mirrors the turn too, so it flips on screen left to right.
+            layout.cells[i] = BlockPlacement(blockID: p.blockID, quarterTurns: -p.quarterTurns, flipped: !p.flipped)
+        }
+    }
+
+    mutating func fill(with blockID: UUID) {
+        layout.cells = Array(repeating: BlockPlacement(blockID: blockID), count: layout.count)
+    }
+
+    /// Alternates two blocks like a checkerboard, starting with `first` in the top-left square.
+    mutating func checkerboard(_ first: UUID, _ second: UUID) {
+        for row in 0..<layout.rows {
+            for column in 0..<layout.columns {
+                layout[row, column] = BlockPlacement(blockID: (row + column).isMultiple(of: 2) ? first : second)
+            }
+        }
+    }
+
+    /// Turns every other square a quarter turn, which makes pinwheels and zigzags from simple blocks.
+    mutating func turnAlternateSquares() {
+        for row in 0..<layout.rows {
+            for column in 0..<layout.columns where !(row + column).isMultiple(of: 2) {
+                turn([layout.index(row: row, column: column)], quarterTurns: 1)
+            }
+        }
+    }
+
+    /// Turns each square of every 2×2 group a further quarter turn, so four copies meet in the middle.
+    mutating func turnInRings() {
+        for row in 0..<layout.rows {
+            for column in 0..<layout.columns {
+                guard let p = layout[row, column] else { continue }
+                let turns = [[0, 1], [3, 2]][row % 2][column % 2]
+                layout[row, column] = BlockPlacement(blockID: p.blockID, quarterTurns: turns, flipped: p.flipped)
+            }
+        }
+    }
+
+    // MARK: Fabrics
+
+    /// Every fabric in the finished quilt: blocks as placed, sashing and border.
+    var quiltPalette: [PaletteEntry] {
+        Block.palette(of: layoutPieces())
+    }
+
+    /// Swaps one fabric for another everywhere: in every block, the sashing and the border.
+    mutating func replaceFabric(_ old: Fabric, with new: Fabric) {
+        for b in blocks.indices {
+            for p in blocks[b].pieces.indices where blocks[b].pieces[p].fabric == old {
+                blocks[b].pieces[p].fabric = new
+            }
+        }
+        if layout.sashingFabric == old { layout.sashingFabric = new }
+        if layout.borderFabric == old { layout.borderFabric = new }
+    }
+
+    /// A copy without images that nothing points at.
+    func prunedImages() -> QuiltPattern {
+        var used = Set(blocks.flatMap(\.pieces).compactMap(\.fabric.imageID))
+        used.formUnion(blocks.compactMap(\.referenceImageID))
+        if let id = layout.sashingFabric.imageID { used.insert(id) }
+        if let id = layout.borderFabric.imageID { used.insert(id) }
+        var copy = self
+        copy.images = images.filter { used.contains($0.key) }
+        return copy
     }
 }

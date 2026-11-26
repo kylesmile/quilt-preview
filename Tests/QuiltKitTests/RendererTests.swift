@@ -7,10 +7,15 @@ import Testing
 struct RendererTests {
     static let red = RGBA(1, 0, 0)
 
+    /// A 20×10 quilt: one 10 inch block filled by the piece, then an empty square.
     static func quilt(_ fabric: Fabric) -> QuiltPattern {
-        var p = QuiltPattern(width: 20, height: 10, background: .white)
+        let block = Block(name: "Test", pieces: [Piece(points: square, fabric: fabric)])
+        var p = QuiltPattern(
+            blockSize: 10, blocks: [block],
+            layout: QuiltLayout(rows: 1, columns: 2, cells: [BlockPlacement(blockID: block.id), nil]),
+            background: .white
+        )
         p.showSeams = false
-        p.pieces = [Piece(points: square, fabric: fabric)]
         return p
     }
 

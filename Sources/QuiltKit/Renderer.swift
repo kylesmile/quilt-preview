@@ -16,13 +16,19 @@ public final class QuiltRenderer {
         return image
     }
 
-    public func draw(_ pattern: QuiltPattern, in ctx: CGContext, seamWidth: Double) {
-        for piece in pattern.pieces {
+    /// Draws pieces, then their seams if the pattern shows them.
+    public func draw(_ pieces: [Piece], of pattern: QuiltPattern, in ctx: CGContext, seamWidth: Double) {
+        for piece in pieces {
             draw(piece, images: pattern.images, in: ctx)
         }
         if pattern.showSeams {
-            strokeSeams(of: pattern.pieces, color: pattern.seamColor, width: seamWidth, in: ctx)
+            strokeSeams(of: pieces, color: pattern.seamColor, width: seamWidth, in: ctx)
         }
+    }
+
+    /// Draws the finished quilt, blocks laid out with sashing and border.
+    public func draw(_ pattern: QuiltPattern, in ctx: CGContext, seamWidth: Double) {
+        draw(pattern.layoutPieces(), of: pattern, in: ctx, seamWidth: seamWidth)
     }
 
     public func draw(_ piece: Piece, images: [String: Data], in ctx: CGContext) {

@@ -3,10 +3,10 @@ import Foundation
 import Testing
 @testable import QuiltKit
 
-@Suite("QuiltPattern editing")
+@Suite("Block editing")
 struct PatternEditingTests {
-    static func pattern(_ pieces: Piece...) -> QuiltPattern {
-        QuiltPattern(pieces: pieces)
+    static func pattern(_ pieces: Piece...) -> Block {
+        Block(name: "Test", pieces: pieces)
     }
 
     static let box = Piece(points: square, fabric: .solid(Fabric.navy))
@@ -118,21 +118,24 @@ struct PatternEditingTests {
         }
     }
 
-    @Suite("fitToPieces")
-    struct FitToPieces {
-        @Test("moves pieces to the corner and hugs them") func fit() {
-            var p = pattern(box)
-            p.translate([box.id], by: CGVector(dx: 5, dy: 5))
-            p.fitToPieces()
-            #expect(p.width == 10 && p.height == 10)
-            #expect(p.pieces[0].bounds.origin == .zero)
+    @Suite("replace")
+    struct Replace {
+        @Test("swaps one piece for several in the same place in the stack") func stacking() {
+            let top = Piece(points: square, fabric: .standard)
+            var b = pattern(box, top)
+            let ids = b.replace(box.id, with: [square, square])
+            #expect(b.pieces.count == 3)
+            #expect(b.pieces.last?.id == top.id)
+            #expect(Set(b.pieces.prefix(2).map(\.id)) == ids)
+            #expect(b.pieces[0].fabric == box.fabric)
         }
     }
 
     @Suite("prunedImages")
     struct PrunedImages {
         @Test("drops images nothing uses") func prune() {
-            var p = pattern(Piece(points: square, fabric: Fabric(style: .image, primary: .white, imageID: "used")))
+            let block = pattern(Piece(points: square, fabric: Fabric(style: .image, primary: .white, imageID: "used")))
+            var p = QuiltPattern(blocks: [block])
             p.images = ["used": Data([1]), "stale": Data([2])]
             #expect(Set(p.prunedImages().images.keys) == ["used"])
         }
